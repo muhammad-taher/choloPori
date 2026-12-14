@@ -219,23 +219,24 @@ def test_cloudflare_model_selection_in_main_window_and_settings(qtbot, tmp_path)
     assert win.model_quick_combo.isEnabled() is True
     assert win._ensure_provider_credentials("Translation", for_easy_bangla=False) is True
 
-    # Switch to Gemini -> Fetch Models button works in Settings & bottom status bar
-    gem_idx = win.provider_quick_combo.findData("gemini")
-    assert gem_idx >= 0
-    win.provider_quick_combo.setCurrentIndex(gem_idx)
-    assert win.refresh_models_btn.isHidden() is False
-    assert win.refresh_models_btn.isEnabled() is True
-
+    # Switch to Gemini -> no extra Fetch button needed; all available Gemini models load automatically
+    assert not hasattr(win, "refresh_models_btn")
     fetched_gem = [("gemini-3.0-flash", "Gemini 3.0 Flash — Next-gen fast model")]
     win.ai_service.fetch_gemini_models = lambda: fetched_gem
     mgr.add_key("AIzaSyQuickFetchTestKey1234", provider="gemini")
-    win.refresh_models_btn.click()
+    win._allow_auto_fetch_gemini = True
+
+    gem_idx = win.provider_quick_combo.findData("gemini")
+    assert gem_idx >= 0
+    win.provider_quick_combo.setCurrentIndex(gem_idx)
     qtbot.waitUntil(lambda: win.model_quick_combo.findData("gemini-3.0-flash") >= 0, timeout=3000)
+    assert win.model_quick_combo.findData("gemini-flash-latest") >= 0
 
     dlg_gem = SettingsDialog(win.settings, db, mgr, win.ai_service)
     qtbot.addWidget(dlg_gem)
-    assert dlg_gem.fetch_models_btn.isHidden() is False
+    assert dlg_gem.fetch_models_btn.isHidden() is True
     assert dlg_gem.model_combo.findData("gemini-3.0-flash") >= 0
+    assert dlg_gem.model_combo.findData("gemini-flash-latest") >= 0
 
 
 def test_word_details_third_panel_hover_and_customization(qtbot, tmp_path):

@@ -320,6 +320,8 @@ class MainWindow(QMainWindow):
         self._prefetch_worker: _WordPrefetchWorker | None = None
         self._voice_worker: _VoiceListenerWorker | None = None
         self._quick_fetch_worker: _QuickFetchModelsWorker | None = None
+        self._gemini_auto_fetch_started = False
+        self._allow_auto_fetch_gemini = os.environ.get("PYTEST_CURRENT_TEST") is None
         self._live_cf_models: list[tuple[str, str]] = []
         self._live_ollama_models: list[tuple[str, str]] = []
         self._voice_mode_active = False
@@ -670,16 +672,9 @@ class MainWindow(QMainWindow):
         self.model_quick_combo.setToolTip("Switch active AI model (configure provider/tokens in Settings)")
         self.model_quick_combo.currentIndexChanged.connect(self._on_quick_model_changed)
 
-        self.refresh_models_btn = QPushButton("Fetch Models")
-        self.refresh_models_btn.setToolTip(
-            "Fetch all live models available for the active AI provider (Gemini, Cloudflare, or Ollama)"
-        )
-        self.refresh_models_btn.clicked.connect(self._on_quick_fetch_models)
-
         self.status_bar.addWidget(self.read_hover_status, 1)
         self.status_bar.addPermanentWidget(self.provider_quick_combo)
         self.status_bar.addPermanentWidget(self.model_quick_combo)
-        self.status_bar.addPermanentWidget(self.refresh_models_btn)
 
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.translate_current_text)
@@ -741,12 +736,10 @@ class MainWindow(QMainWindow):
                 "Instant + Word Links • Easy Bangla via Cloudflare", "google-translate"
             )
             self.model_quick_combo.setEnabled(False)
-            self.refresh_models_btn.setVisible(False)
             self.model_quick_combo.blockSignals(False)
             return
 
         self.model_quick_combo.setEnabled(True)
-        self.refresh_models_btn.setVisible(True)
         if provider == "cloudflare":
             catalog = self._merge_model_catalogs(
                 SUPPORTED_CLOUDFLARE_MODELS, self._live_cf_models
@@ -775,6 +768,9 @@ class MainWindow(QMainWindow):
             self.model_quick_combo.setCurrentIndex(idx)
         self.model_quick_combo.blockSignals(False)
 
+        if provider == "gemini":
+            self._auto_fetch_gemini_models_if_needed()
+
     @staticmethod
     def _merge_model_catalogs(
         primary: list[tuple[str, str]],
@@ -788,66 +784,33 @@ class MainWindow(QMainWindow):
                 merged.append((model_id, desc))
         return merged
 
-    def _on_quick_fetch_models(self) -> None:
-        provider = self.settings.ai_provider
-        if provider not in ("gemini", "cloudflare", "ollama"):
+    def _auto_fetch_gemini_models_if_needed(self, *, force: bool = False) -> None:
+        if not force and (
+            not self._allow_auto_fetch_gemini
+            or self._gemini_auto_fetch_started
+            or self.ai_service.gemini.cached_live_models
+        ):
+            return
+        if not self.key_manager.list_keys(provider="gemini"):
             return
         if self._quick_fetch_worker and self._quick_fetch_worker.isRunning():
             return
-        if provider == "gemini" and not self.key_manager.list_keys(provider="gemini"):
-            QMessageBox.information(
-                self,
-                "Gemini Key Needed",
-                "Please add a Gemini API key in Settings first so CholoPori can fetch all available Gemini models.",
-            )
-            return
-        if provider == "cloudflare":
-            if not self.settings.cloudflare_account_id.strip():
-                QMessageBox.information(
-                    self,
-                    "Account ID Needed",
-                    "Please enter your Cloudflare Account ID in Settings first.",
-                )
-                return
-            if not self.key_manager.list_keys(provider="cloudflare"):
-                QMessageBox.information(
-                    self,
-                    "Cloudflare Token Needed",
-                    "Please add a Cloudflare API Token in Settings first.",
-                )
-                return
-
-        target = (
-            self.settings.ollama_base_url
-            if provider == "ollama"
-            else self.settings.cloudflare_account_id
-        )
-        self.refresh_models_btn.setEnabled(False)
-        self.refresh_models_btn.setText("Fetching...")
-        worker = _QuickFetchModelsWorker(self.ai_service, provider, target, self)
+        self._gemini_auto_fetch_started = True
+        worker = _QuickFetchModelsWorker(self.ai_service, "gemini", "", self)
         worker.completed.connect(self._on_quick_fetch_models_done)
-        worker.failed.connect(self._on_quick_fetch_models_failed)
+        worker.failed.connect(lambda _err: None)
         self._quick_fetch_worker = worker
         worker.start()
 
     def _on_quick_fetch_models_done(self, provider: str, models: list) -> None:
-        self.refresh_models_btn.setEnabled(True)
-        self.refresh_models_btn.setText("Fetch Models")
         if provider == "gemini":
             self.ai_service.gemini.cached_live_models = list(models)
         elif provider == "ollama":
             self._live_ollama_models = list(models)
         elif provider == "cloudflare":
             self._live_cf_models = list(models)
-        self._sync_quick_model_combo()
-        self.read_hover_status.setText(
-            f"Loaded {len(models)} available {provider} models."
-        )
-
-    def _on_quick_fetch_models_failed(self, error_message: str) -> None:
-        self.refresh_models_btn.setEnabled(True)
-        self.refresh_models_btn.setText("Fetch Models")
-        QMessageBox.warning(self, "Could Not Fetch Models", error_message)
+        if self.settings.ai_provider == provider:
+            self._sync_quick_model_combo()
 
     def _on_quick_provider_changed(self, _index: int) -> None:
         provider = str(self.provider_quick_combo.currentData() or "cloudflare")
@@ -1804,7 +1767,8 @@ class MainWindow(QMainWindow):
         if self._ocr_worker and self._ocr_worker.isRunning():
             self._ocr_worker.wait(2000)
         if self._quick_fetch_worker and self._quick_fetch_worker.isRunning():
-            self._quick_fetch_worker.wait(1000)
+            if not self._quick_fetch_worker.wait(1000):
+                self._quick_fetch_worker.setParent(None)
         if self._prefetch_worker and self._prefetch_worker.isRunning():
             if not self._prefetch_worker.wait(1000):
                 self._prefetch_worker.setParent(None)
