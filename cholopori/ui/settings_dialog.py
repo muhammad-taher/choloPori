@@ -107,6 +107,8 @@ class _FetchModelsWorker(QThread):
         try:
             if self._provider == "ollama":
                 models = self._service.fetch_ollama_models(base_url=self._target)
+            elif self._provider == "gemini":
+                models = self._service.fetch_gemini_models()
             else:
                 models = self._service.fetch_cloudflare_models(account_id=self._target)
             self.completed.emit(self._provider, models)
@@ -414,6 +416,9 @@ class SettingsDialog(QDialog):
         self._fetch_models_worker: _FetchModelsWorker | None = None
         self._live_cf_models: list[tuple[str, str]] = []
         self._live_ollama_models: list[tuple[str, str]] = []
+        self._live_gemini_models: list[tuple[str, str]] = list(
+            self._ai_service.gemini.cached_live_models
+        )
         self._last_provider_id = self._settings.ai_provider
 
         root = QVBoxLayout(self)
@@ -555,7 +560,7 @@ class SettingsDialog(QDialog):
         self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.fetch_models_btn = QPushButton("Fetch Live Models")
         self.fetch_models_btn.setToolTip(
-            "Fetch hosted Cloudflare models or locally installed Ollama models"
+            "Fetch all available models from Gemini, Cloudflare Workers AI, or Local Ollama"
         )
         self.fetch_models_btn.clicked.connect(self._on_fetch_models)
         model_row.addWidget(self.model_combo, 1)
@@ -674,7 +679,13 @@ class SettingsDialog(QDialog):
                 self.model_combo.addItem(f"{model_id} — {desc}", model_id)
             target_model = self._settings.ollama_model
         else:
-            for model_id, desc in SUPPORTED_GEMINI_MODELS:
+            models = list(self._live_gemini_models)
+            known_ids = {m[0] for m in models}
+            for mid, desc in SUPPORTED_GEMINI_MODELS:
+                if mid not in known_ids:
+                    models.append((mid, desc))
+                    known_ids.add(mid)
+            for model_id, desc in models:
                 self.model_combo.addItem(f"{model_id} — {desc}", model_id)
             target_model = self._settings.gemini_model
 
@@ -693,7 +704,7 @@ class SettingsDialog(QDialog):
         self.cf_account_input.setVisible(uses_cf)
         self.ollama_url_label.setVisible(is_ollama)
         self.ollama_url_input.setVisible(is_ollama)
-        self.fetch_models_btn.setVisible(uses_cf or is_ollama)
+        self.fetch_models_btn.setVisible(True)
 
         if provider == "google_translate":
             self.cf_account_label.setText("Cloudflare Account ID (Easy Bangla):")
@@ -729,8 +740,12 @@ class SettingsDialog(QDialog):
             self.add_key_btn.setText("Add Token")
         else:
             self.model_label.setText("Model:")
+            self.fetch_models_btn.setText("Fetch Live Models")
+            self.fetch_models_btn.setToolTip(
+                "Fetch all available Gemini models from Google AI using your Gemini API key"
+            )
             self.provider_hint_label.setText(
-                "Optional Google Gemini API mode. Paste a Gemini API key below if you prefer Gemini models."
+                "Optional Google Gemini API mode. Paste a Gemini API key below and click Fetch Live Models to list all available Gemini models."
             )
             self.new_label_input.setPlaceholderText("Label (e.g. Personal Gemini)")
             self.new_key_input.setPlaceholderText("Paste your Gemini API key (AIza...)")
@@ -754,6 +769,16 @@ class SettingsDialog(QDialog):
         if provider == "ollama":
             target = self.ollama_url_input.text().strip() or "http://localhost:11434"
             fetch_prov = "ollama"
+        elif provider == "gemini":
+            if not self._key_manager.list_keys(provider="gemini"):
+                QMessageBox.information(
+                    self,
+                    "Gemini Key Needed",
+                    "Please add a Gemini API key first so CholoPori can fetch all available Gemini models.",
+                )
+                return
+            target = ""
+            fetch_prov = "gemini"
         else:
             target = self.cf_account_input.text().strip()
             fetch_prov = "cloudflare"
@@ -792,6 +817,17 @@ class SettingsDialog(QDialog):
                 self,
                 "Local Models Loaded",
                 f"Found {len(models)} installed Ollama models.",
+            )
+        elif provider == "gemini":
+            self.fetch_models_btn.setText("Fetch Live Models")
+            self._live_gemini_models = models
+            self._ai_service.gemini.cached_live_models = list(models)
+            self._settings.gemini_model = current_sel
+            self._populate_models_combo("gemini")
+            QMessageBox.information(
+                self,
+                "Gemini Models Loaded",
+                f"Loaded {len(models)} available Gemini models.",
             )
         else:
             self.fetch_models_btn.setText("Fetch Live Models")

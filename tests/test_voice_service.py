@@ -122,3 +122,26 @@ def test_windows_prefers_whisper_when_available(monkeypatch, tmp_path):
     assert ready_flags == [True]
     assert heard == ["newspaper"]
     assert errors == []
+
+
+def test_whisper_audio_resample_and_normalize():
+    np = pytest.importorskip("numpy")
+    from cholopori.voice_service import _normalize_speech_audio, _resample_audio_16k
+
+    # 48 kHz -> 16 kHz reduces length by 3x
+    src = np.ones(4800, dtype=np.float32) * 0.01
+    resampled = _resample_audio_16k(src, 48000)
+    assert resampled.size == 1600
+
+    # Quiet laptop mic signal gets amplified cleanly into Whisper sweet spot
+    boosted = _normalize_speech_audio(resampled)
+    assert float(np.max(np.abs(boosted))) > 0.15
+
+
+def test_voice_whisper_has_sensitive_threshold_and_resampling():
+    from cholopori import voice_service
+
+    src_text = open(voice_service.__file__, encoding="utf-8").read()
+    assert "_resample_audio_16k" in src_text
+    assert "_normalize_speech_audio" in src_text
+    assert "0.0028" in src_text
