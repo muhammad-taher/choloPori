@@ -8,11 +8,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
-from cholopori.config import get_app_data_dir
+from cholopori.config import get_app_data_dir, get_bundled_helper_path
 
 SUPPORTED_IMAGE_EXTENSIONS: set[str] = {
     ".png",
@@ -120,6 +121,58 @@ for idx in 0..<rows.count {
 print(outputLines.joined(separator: "\n"))
 """
 
+_WINDOWS_OCR_PS_SCRIPT = r"""
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$ImagePath
+)
+
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = "Stop"
+
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+
+function Await-WinRT($WinRtTask, $ResultType) {
+    $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    return $netTask.Result
+}
+
+$file = Await-WinRT ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImagePath)) ([Windows.Storage.StorageFile])
+$stream = Await-WinRT ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+try {
+    $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new("en-US"))
+    if (-not $engine) {
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    }
+    if (-not $engine) {
+        throw "Windows OCR engine is unavailable on this system."
+    }
+    $result = Await-WinRT ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    foreach ($line in $result.Lines) {
+        Write-Output $line.Text
+    }
+} finally {
+    if ($stream) { $stream.Dispose() }
+}
+"""
+
+
+def _subprocess_window_kwargs() -> dict[str, int]:
+    """Hide transient console windows when spawning helper subprocesses on Windows."""
+    if sys.platform.startswith("win") and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
 
 class OCRError(Exception):
     """User-friendly error raised when image text extraction fails."""
@@ -136,8 +189,8 @@ class OCRService:
     """
     Extracts English text from uploaded or dropped images.
 
-    Uses Apple's native Vision framework (`VNRecognizeTextRequest`) on macOS for
-    high-accuracy recognition and falls back to the Tesseract CLI across platforms.
+    Uses Apple's native Vision framework (`VNRecognizeTextRequest`) on macOS,
+    RapidOCR / Windows WinRT OCR on Windows, and falls back to Tesseract CLI.
     """
 
     def __init__(
@@ -148,6 +201,7 @@ class OCRService:
         self._ocr_runner = ocr_runner
         self._cache_dir = cache_dir or (get_app_data_dir() / "ocr_bin")
         self._compile_lock = threading.Lock()
+        self._rapidocr_engine: Any | None = None
 
     def _find_swiftc(self) -> str | None:
         if sys.platform != "darwin":
@@ -163,13 +217,18 @@ class OCRService:
             "/usr/local/bin/tesseract",
             "/usr/bin/tesseract",
             r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+            r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
         ):
             if Path(candidate).exists():
                 return candidate
         return None
 
     def _ensure_vision_binary(self) -> Path:
-        """Compile the native macOS Vision OCR helper binary once and reuse it."""
+        """Return pre-bundled macOS Vision OCR helper or compile it once via `swiftc`."""
+        bundled = get_bundled_helper_path("cholopori_vision_ocr")
+        if bundled is not None:
+            return bundled
+
         swiftc = self._find_swiftc()
         if not swiftc:
             raise OCRError("Swift compiler is unavailable for Apple Vision OCR.")
@@ -215,6 +274,16 @@ class OCRService:
             tmp_bin.replace(binary_path)
             return binary_path
 
+    def export_vision_helper_binary(self, output_path: Path) -> Path:
+        """Compile (if needed) and copy the macOS Vision helper to `output_path` for bundling."""
+        binary = self._ensure_vision_binary()
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if binary.resolve() != out.resolve():
+            shutil.copy2(binary, out)
+        out.chmod(0o755)
+        return out
+
     def _run_vision_ocr(self, image_path: Path) -> str:
         binary = self._ensure_vision_binary()
         try:
@@ -232,6 +301,103 @@ class OCRService:
             raise OCRError(f"Apple Vision OCR failed: {detail or f'exit {proc.returncode}'}")
         return proc.stdout
 
+    def _run_rapidocr(self, image_path: Path) -> str:
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+        except ImportError as exc:
+            raise OCRError("RapidOCR is not installed.") from exc
+
+        if self._rapidocr_engine is None:
+            self._rapidocr_engine = RapidOCR()
+
+        result, _ = self._rapidocr_engine(str(image_path))
+        if not result:
+            return ""
+
+        boxes: list[tuple[float, float, float, str]] = []
+        for item in result:
+            if not item or len(item) < 2:
+                continue
+            pts, text = item[0], str(item[1]).strip()
+            if not text or not pts:
+                continue
+            ys = [float(p[1]) for p in pts]
+            xs = [float(p[0]) for p in pts]
+            mid_y = (min(ys) + max(ys)) / 2.0
+            min_x = min(xs)
+            height = max(max(ys) - min(ys), 8.0)
+            boxes.append((mid_y, min_x, height, text))
+
+        if not boxes:
+            return ""
+
+        boxes.sort(key=lambda b: (b[0], b[1]))
+        avg_h = sum(b[2] for b in boxes) / len(boxes)
+        row_tol = max(avg_h * 0.55, 6.0)
+        para_gap = max(avg_h * 1.55, 16.0)
+
+        rows: list[list[tuple[float, float, float, str]]] = []
+        row_ys: list[float] = []
+        for b in boxes:
+            if row_ys and abs(b[0] - row_ys[-1]) <= row_tol:
+                rows[-1].append(b)
+                n = len(rows[-1])
+                row_ys[-1] = ((row_ys[-1] * (n - 1)) + b[0]) / n
+            else:
+                rows.append([b])
+                row_ys.append(b[0])
+
+        lines: list[str] = []
+        for idx, row in enumerate(rows):
+            row.sort(key=lambda b: b[1])
+            line_text = " ".join(b[3] for b in row)
+            if idx > 0 and (row_ys[idx] - row_ys[idx - 1]) > para_gap:
+                lines.append("")
+            lines.append(line_text)
+        return "\n".join(lines)
+
+    def _run_windows_native_ocr(self, image_path: Path) -> str:
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps:
+            raise OCRError("PowerShell is unavailable for Windows native OCR.")
+
+        fd, raw_script = tempfile.mkstemp(prefix="cholopori_win_ocr_", suffix=".ps1")
+        os.close(fd)
+        script_path = Path(raw_script)
+        try:
+            script_path.write_text(_WINDOWS_OCR_PS_SCRIPT, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    ps,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_path),
+                    "-ImagePath",
+                    str(image_path.resolve()),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                **_subprocess_window_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise OCRError(f"Windows OCR failed: {exc}") from exc
+        finally:
+            try:
+                script_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[:240]
+            raise OCRError(f"Windows OCR failed: {detail or f'exit {proc.returncode}'}")
+        return proc.stdout
+
     def _run_tesseract_ocr(self, image_path: Path) -> str:
         tesseract_bin = self._find_tesseract()
         if not tesseract_bin:
@@ -247,6 +413,7 @@ class OCRService:
                 capture_output=True,
                 text=True,
                 timeout=60,
+                **_subprocess_window_kwargs(),
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise OCRError(f"Tesseract OCR failed: {exc}") from exc
@@ -272,21 +439,40 @@ class OCRService:
         resolved = path.resolve()
         if self._ocr_runner is not None:
             raw_text = self._ocr_runner(resolved)
-        elif sys.platform == "darwin" and self._find_swiftc():
+        elif sys.platform == "darwin":
+            if get_bundled_helper_path("cholopori_vision_ocr") is not None or self._find_swiftc():
+                try:
+                    raw_text = self._run_vision_ocr(resolved)
+                except OCRError as vision_err:
+                    raw_text = self._run_fallback_ocr(resolved, primary_error=vision_err)
+            else:
+                raw_text = self._run_fallback_ocr(resolved)
+        elif sys.platform.startswith("win"):
             try:
-                raw_text = self._run_vision_ocr(resolved)
-            except OCRError as vision_err:
-                if self._find_tesseract():
-                    raw_text = self._run_tesseract_ocr(resolved)
-                else:
-                    raise vision_err
+                raw_text = self._run_rapidocr(resolved)
+            except OCRError:
+                try:
+                    raw_text = self._run_windows_native_ocr(resolved)
+                except OCRError as win_err:
+                    raw_text = self._run_fallback_ocr(resolved, primary_error=win_err)
         else:
-            raw_text = self._run_tesseract_ocr(resolved)
+            raw_text = self._run_fallback_ocr(resolved)
 
         cleaned = _clean_ocr_text(raw_text)
         if not cleaned:
             raise OCRError("No readable English text was found in the selected image.")
         return cleaned
+
+    def _run_fallback_ocr(self, resolved: Path, primary_error: OCRError | None = None) -> str:
+        try:
+            return self._run_rapidocr(resolved)
+        except OCRError:
+            pass
+        if self._find_tesseract():
+            return self._run_tesseract_ocr(resolved)
+        if primary_error is not None:
+            raise primary_error
+        return self._run_tesseract_ocr(resolved)
 
     def extract_text_from_images(self, image_paths: list[str | Path]) -> str:
         """Extract and join English text from one or more image files in order."""

@@ -125,3 +125,34 @@ def get_custom_fonts_dir() -> Path:
     fonts_dir = get_app_data_dir() / "fonts"
     fonts_dir.mkdir(parents=True, exist_ok=True)
     return fonts_dir
+
+
+def get_bundle_root() -> Path:
+    """Return the runtime bundle root (PyInstaller _MEIPASS when frozen, else repo root)."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent.parent
+
+
+def get_resource_path(*parts: str) -> Path:
+    """Resolve a bundled resource path cleanly in dev and PyInstaller frozen builds."""
+    return get_bundle_root().joinpath(*parts)
+
+
+def get_bundled_helper_path(name: str) -> Path | None:
+    """Locate a pre-compiled native helper binary bundled inside a packaged app."""
+    candidates: list[Path] = [
+        get_resource_path("helpers", name),
+        get_resource_path(name),
+    ]
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "helpers" / name)
+        # PyInstaller macOS .app places data files under Contents/Resources/
+        candidates.append(exe_dir.parent / "Resources" / "helpers" / name)
+
+    for candidate in candidates:
+        if candidate.is_file():
+            if sys.platform.startswith("win") or os.access(candidate, os.X_OK):
+                return candidate
+    return None

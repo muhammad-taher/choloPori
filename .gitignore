@@ -46,6 +46,7 @@ memory/
 
 # Packaging artifacts
 *.spec
+!packaging/**/*.spec
 *.app/
 *.exe
 *.dmg

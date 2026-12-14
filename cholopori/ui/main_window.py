@@ -39,6 +39,7 @@ from cholopori.config import (
     SUPPORTED_CLOUDFLARE_MODELS,
     SUPPORTED_GEMINI_MODELS,
     SUPPORTED_OLLAMA_MODELS,
+    get_resource_path,
 )
 from cholopori.database import DatabaseManager
 from cholopori.gemini_service import GeminiService
@@ -1500,7 +1501,7 @@ class MainWindow(QMainWindow):
         self._update_status_counts()
 
     def load_sample_article(self) -> None:
-        sample_path = Path(__file__).resolve().parent.parent.parent / "assets" / "sample_article.txt"
+        sample_path = get_resource_path("assets", "sample_article.txt")
         if sample_path.exists():
             text = sample_path.read_text(encoding="utf-8")
         else:

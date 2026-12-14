@@ -15,7 +15,7 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from cholopori.config import get_app_data_dir
+from cholopori.config import get_app_data_dir, get_bundled_helper_path
 
 _EN_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:['\u2019-][A-Za-z0-9]+)*")
 
@@ -519,6 +519,179 @@ DispatchQueue.global(qos: .userInitiated).async {
 RunLoop.main.run()
 """
 
+_WINDOWS_VOICE_PS_SCRIPT = r"""
+param(
+    [string]$HintsFile = ""
+)
+
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = "Stop"
+
+function Emit-VoiceJson([hashtable]$Obj) {
+    $json = $Obj | ConvertTo-Json -Compress
+    [Console]::Out.WriteLine($json)
+    [Console]::Out.Flush()
+}
+
+try {
+    Add-Type -AssemblyName System.Speech
+} catch {
+    Emit-VoiceJson @{ type = "error"; message = "Windows Speech Recognition (.NET System.Speech) is unavailable." }
+    exit 2
+}
+
+$engine = $null
+try {
+    $recognizers = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
+    $chosen = $recognizers | Where-Object { $_.Culture.Name -eq "en-US" } | Select-Object -First 1
+    if (-not $chosen) {
+        $chosen = $recognizers | Where-Object { $_.Culture.TwoLetterISOLanguageName -eq "en" } | Select-Object -First 1
+    }
+    if (-not $chosen) {
+        $chosen = $recognizers | Select-Object -First 1
+    }
+    if ($chosen) {
+        $engine = New-Object System.Speech.Recognition.SpeechRecognitionEngine($chosen)
+    } else {
+        $engine = New-Object System.Speech.Recognition.SpeechRecognitionEngine
+    }
+} catch {
+    Emit-VoiceJson @{ type = "error"; message = ("Could not initialize English speech recognizer: " + $_.Exception.Message) }
+    exit 3
+}
+
+$loadedHints = $false
+if ($HintsFile -and (Test-Path -LiteralPath $HintsFile)) {
+    try {
+        $rawWords = Get-Content -LiteralPath $HintsFile -Encoding UTF8 |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -ne "" } |
+            Select-Object -First 250
+        if ($rawWords -and $rawWords.Count -gt 0) {
+            $choices = New-Object System.Speech.Recognition.Choices
+            foreach ($w in $rawWords) {
+                $choices.Add($w)
+            }
+            $gb = New-Object System.Speech.Recognition.GrammarBuilder($choices)
+            $hintGrammar = New-Object System.Speech.Recognition.Grammar($gb)
+            $hintGrammar.Weight = 0.85
+            $engine.LoadGrammar($hintGrammar)
+            $loadedHints = $true
+        }
+    } catch {
+        # Continue cleanly with DictationGrammar fallback
+    }
+}
+
+try {
+    $dictGrammar = New-Object System.Speech.Recognition.DictationGrammar
+    $dictGrammar.Weight = if ($loadedHints) { 0.45 } else { 1.0 }
+    $engine.LoadGrammar($dictGrammar)
+} catch {
+    if (-not $loadedHints) {
+        Emit-VoiceJson @{ type = "error"; message = ("Could not load speech grammar: " + $_.Exception.Message) }
+        exit 4
+    }
+}
+
+try {
+    $engine.SetInputToDefaultAudioDevice()
+} catch {
+    Emit-VoiceJson @{ type = "error"; message = ("No active Windows microphone input device was found: " + $_.Exception.Message) }
+    exit 5
+}
+
+$hypSub = Register-ObjectEvent -InputObject $engine -EventName "SpeechHypothesized" -SourceIdentifier "CholoPoriSpeechHyp"
+$recSub = Register-ObjectEvent -InputObject $engine -EventName "SpeechRecognized" -SourceIdentifier "CholoPoriSpeechRec"
+
+try {
+    $engine.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
+    Emit-VoiceJson @{ type = "ready"; on_device = $true }
+
+    $lastCount = 0
+    $lastTail = ""
+
+    while ($true) {
+        $evt = Wait-Event -Timeout 1
+        if (-not $evt) { continue }
+        $src = $evt.SourceIdentifier
+        $text = ""
+        try {
+            if ($evt.SourceEventArgs -and $evt.SourceEventArgs.Result) {
+                $text = [string]$evt.SourceEventArgs.Result.Text
+            }
+        } finally {
+            Remove-Event -EventIdentifier $evt.EventIdentifier -ErrorAction SilentlyContinue
+        }
+
+        if ($src -ne "CholoPoriSpeechHyp" -and $src -ne "CholoPoriSpeechRec") {
+            continue
+        }
+
+        $trimmed = $text.Trim()
+        if ($trimmed -ne "") {
+            $tokens = @($trimmed -split "\s+" | Where-Object { $_ -ne "" })
+            if ($tokens.Count -gt 0) {
+                $delta = @()
+                if ($tokens.Count -gt $lastCount) {
+                    $delta = @($tokens[$lastCount..($tokens.Count - 1)])
+                } elseif ($tokens.Count -eq $lastCount -and $tokens[-1] -ne $lastTail) {
+                    $delta = @($tokens[-1])
+                }
+                $lastCount = $tokens.Count
+                $lastTail = $tokens[-1]
+                if ($delta.Count -gt 0) {
+                    Emit-VoiceJson @{
+                        type = "words"
+                        words = $delta
+                        transcript = $trimmed
+                    }
+                }
+            }
+        }
+
+        if ($src -eq "CholoPoriSpeechRec") {
+            $lastCount = 0
+            $lastTail = ""
+        }
+    }
+} catch {
+    Emit-VoiceJson @{ type = "error"; message = ("Windows Speech error: " + $_.Exception.Message) }
+    exit 6
+} finally {
+    Unregister-Event -SourceIdentifier "CholoPoriSpeechHyp" -ErrorAction SilentlyContinue
+    Unregister-Event -SourceIdentifier "CholoPoriSpeechRec" -ErrorAction SilentlyContinue
+    if ($engine) {
+        try { $engine.RecognizeAsyncCancel() } catch {}
+        try { $engine.Dispose() } catch {}
+    }
+}
+"""
+
+
+def _build_windows_voice_command(script_path: Path, hints_file: Path | None) -> list[str]:
+    ps = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps:
+        raise VoiceServiceError("PowerShell is unavailable for Voice Mode on Windows.")
+    cmd = [
+        ps,
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script_path),
+    ]
+    if hints_file is not None:
+        cmd.extend(["-HintsFile", str(hints_file)])
+    return cmd
+
+
+def _subprocess_window_kwargs() -> dict[str, int]:
+    if sys.platform.startswith("win") and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
 
 StreamRunnerFn = Callable[
     [
@@ -553,7 +726,11 @@ class VoiceRecognitionService:
         return shutil.which("swiftc") or ("/usr/bin/swiftc" if Path("/usr/bin/swiftc").exists() else None)
 
     def _ensure_voice_binary(self) -> Path:
-        """Compile the macOS Apple Speech listener helper binary once and reuse it."""
+        """Return pre-bundled macOS Apple Speech helper or compile it once via `swiftc`."""
+        bundled = get_bundled_helper_path("cholopori_voice_listener")
+        if bundled is not None:
+            return bundled
+
         swiftc = self._find_swiftc()
         if not swiftc:
             raise VoiceServiceError(
@@ -616,6 +793,16 @@ class VoiceRecognitionService:
             tmp_bin.replace(binary_path)
             return binary_path
 
+    def export_voice_helper_binary(self, output_path: Path) -> Path:
+        """Compile (if needed) and copy the macOS Voice helper to `output_path` for bundling."""
+        binary = self._ensure_voice_binary()
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if binary.resolve() != out.resolve():
+            shutil.copy2(binary, out)
+        out.chmod(0o755)
+        return out
+
     def run_session(
         self,
         stop_event: threading.Event,
@@ -629,24 +816,37 @@ class VoiceRecognitionService:
             self._stream_runner(stop_event, contextual_words, on_ready, on_words, on_error)
             return
 
-        if sys.platform != "darwin":
-            on_error("Voice Mode currently requires macOS Speech Recognition.")
-            return
-
-        try:
-            binary = self._ensure_voice_binary()
-        except VoiceServiceError as exc:
-            on_error(str(exc))
-            return
-
         hints_file: Path | None = None
-        cmd = [str(binary)]
+        win_script_file: Path | None = None
         if contextual_words:
             fd, raw_path = tempfile.mkstemp(prefix="cholopori_hints_", suffix=".txt")
             os.close(fd)
             hints_file = Path(raw_path)
             hints_file.write_text("\n".join(contextual_words), encoding="utf-8")
-            cmd.extend(["--hints", str(hints_file)])
+
+        try:
+            if sys.platform == "darwin":
+                binary = self._ensure_voice_binary()
+                cmd = [str(binary)]
+                if hints_file is not None:
+                    cmd.extend(["--hints", str(hints_file)])
+            elif sys.platform.startswith("win"):
+                fd, raw_ps = tempfile.mkstemp(prefix="cholopori_win_voice_", suffix=".ps1")
+                os.close(fd)
+                win_script_file = Path(raw_ps)
+                win_script_file.write_text(_WINDOWS_VOICE_PS_SCRIPT, encoding="utf-8")
+                cmd = _build_windows_voice_command(win_script_file, hints_file)
+            else:
+                raise VoiceServiceError(
+                    "Voice Mode currently supports macOS (Apple Speech) and Windows (System.Speech)."
+                )
+        except VoiceServiceError as exc:
+            if hints_file is not None:
+                hints_file.unlink(missing_ok=True)
+            if win_script_file is not None:
+                win_script_file.unlink(missing_ok=True)
+            on_error(str(exc))
+            return
 
         proc: subprocess.Popen[str] | None = None
         reported_error = False
@@ -657,7 +857,10 @@ class VoiceRecognitionService:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
+                **_subprocess_window_kwargs(),
             )
 
             # Background monitor terminates subprocess immediately when stop_event fires
@@ -717,8 +920,9 @@ class VoiceRecognitionService:
                         proc.kill()
                     except Exception:
                         pass
-            if hints_file is not None:
-                try:
-                    hints_file.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            for tmp_file in (hints_file, win_script_file):
+                if tmp_file is not None:
+                    try:
+                        tmp_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
