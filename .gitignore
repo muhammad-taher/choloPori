@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Secrets & local configuration
+.env
+.env.*
+!.env.example
+apiKeys.txt
+*.key
+*.pem
+*secrets*.json
+credentials*.json
+cholopori_vault.key
+memory/
+
+# Local database & user data
+*.db
+*.sqlite
+*.sqlite3
+.cholopori_data/
+
+# Packaging artifacts
+*.spec
+*.app/
+*.exe
+*.dmg
+
+# Testing & tooling
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# OS files
+.DS_Store
+Thumbs.db
