@@ -775,6 +775,33 @@ StreamRunnerFn = Callable[
 ]
 
 
+def _resample_audio_16k(audio: Any, src_rate: int) -> Any:
+    """Resample 1D float32 audio from `src_rate` Hz to 16000 Hz using NumPy interpolation."""
+    import numpy as np
+
+    arr = np.asarray(audio, dtype=np.float32)
+    if src_rate <= 0 or src_rate == 16000 or arr.size <= 1:
+        return arr
+    target_len = max(1, int(round(arr.size * 16000.0 / float(src_rate))))
+    x_old = np.linspace(0.0, 1.0, num=arr.size, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+    return np.interp(x_new, x_old, arr).astype(np.float32)
+
+
+def _normalize_speech_audio(audio: Any) -> Any:
+    """Boost quiet microphone recordings to a clean Whisper amplitude range."""
+    import numpy as np
+
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    peak = float(np.max(np.abs(arr)))
+    if 0.0015 <= peak < 0.5:
+        gain = min(0.75 / peak, 20.0)
+        arr = np.clip(arr * gain, -1.0, 1.0).astype(np.float32)
+    return arr
+
+
 class VoiceRecognitionService:
     """
     Continuous English speech-to-word service using macOS Apple Speech framework,
@@ -797,11 +824,14 @@ class VoiceRecognitionService:
         self._whisper_lock = threading.Lock()
 
     def _whisper_available(self) -> bool:
-        return (
-            importlib.util.find_spec("faster_whisper") is not None
-            and importlib.util.find_spec("sounddevice") is not None
-            and importlib.util.find_spec("numpy") is not None
-        )
+        try:
+            import faster_whisper  # noqa: F401
+            import numpy  # noqa: F401
+            import sounddevice  # noqa: F401
+
+            return True
+        except Exception:
+            return False
 
     def _load_whisper_model(self, on_status: Callable[[str], None] | None) -> Any:
         with self._whisper_lock:
@@ -851,10 +881,22 @@ class VoiceRecognitionService:
                 on_error(f"Microphone audio capture failed to initialize: {exc}")
             return
 
-        audio_queue: queue.Queue[Any] = queue.Queue(maxsize=200)
+        mic_name = "default mic"
+        capture_rate = 16000
+        try:
+            dev_info = sd.query_devices(kind="input")
+            if isinstance(dev_info, dict):
+                mic_name = str(dev_info.get("name") or mic_name).strip()
+                native_sr = int(float(dev_info.get("default_samplerate") or 16000))
+                if native_sr > 0:
+                    capture_rate = native_sr
+        except Exception:
+            pass
+
+        audio_queue: queue.Queue[Any] = queue.Queue(maxsize=240)
         initial_prompt = " ".join(contextual_words[:120]).strip() or None
 
-        def _audio_callback(indata: Any, _frames: int, _time_info: Any, status: Any) -> None:
+        def _audio_callback(indata: Any, _frames: int, _time_info: Any, _status: Any) -> None:
             if stop_event.is_set():
                 return
             try:
@@ -862,33 +904,60 @@ class VoiceRecognitionService:
             except queue.Full:
                 pass
 
-        try:
-            with sd.InputStream(
-                samplerate=16000,
+        def _open_stream(rate: int):
+            blocksize = max(1600, int(rate * 0.1))
+            return sd.InputStream(
+                samplerate=rate,
                 channels=1,
                 dtype="float32",
-                blocksize=1600,
+                blocksize=blocksize,
                 callback=_audio_callback,
-            ):
+            )
+
+        try:
+            try:
+                stream = _open_stream(capture_rate)
+            except Exception:
+                capture_rate = 16000
+                stream = _open_stream(capture_rate)
+
+            with stream:
                 on_ready(True)
-                pre_roll: collections.deque[Any] = collections.deque(maxlen=2)
+                if on_status is not None:
+                    on_status(
+                        f"Whisper ({self._whisper_model_name}) listening on '{mic_name}' — speak any word on the left."
+                    )
+
+                pre_roll: collections.deque[Any] = collections.deque(maxlen=3)
                 speech_chunks: list[Any] = []
                 in_speech = False
                 silent_blocks = 0
-                noise_floor = 0.008
+                noise_floor = 0.002
+                calibration_samples: list[float] = []
+                max_rms_seen = 0.0
+                blocks_seen = 0
+                warned_silent = False
 
                 def _flush_and_transcribe() -> None:
                     nonlocal speech_chunks, in_speech, silent_blocks
                     if not speech_chunks:
                         return
-                    audio = np.concatenate(speech_chunks).astype(np.float32, copy=False)
+                    raw_audio = np.concatenate(speech_chunks).astype(np.float32, copy=False)
                     speech_chunks = []
                     in_speech = False
                     silent_blocks = 0
-                    if stop_event.is_set() or audio.size < 3200:
+                    if stop_event.is_set():
                         return
+
+                    audio_16k = _resample_audio_16k(raw_audio, capture_rate)
+                    if audio_16k.size < 2400:
+                        return
+                    audio_16k = _normalize_speech_audio(audio_16k)
+
+                    if on_status is not None:
+                        on_status("Whisper: transcribing...")
                     segments, _ = model.transcribe(
-                        audio,
+                        audio_16k,
                         language="en",
                         beam_size=1,
                         best_of=1,
@@ -901,6 +970,10 @@ class VoiceRecognitionService:
                     words = _extract_whisper_words(text)
                     if words and not stop_event.is_set():
                         on_words(words)
+                    elif on_status is not None and not stop_event.is_set():
+                        on_status(
+                            f"Whisper listening on '{mic_name}' — speak clearly..."
+                        )
 
                 while not stop_event.is_set():
                     try:
@@ -912,8 +985,29 @@ class VoiceRecognitionService:
                                 _flush_and_transcribe()
                         continue
 
+                    blocks_seen += 1
                     rms = float(np.sqrt(np.mean(block * block)))
-                    threshold = max(noise_floor * 2.4, 0.011)
+                    if rms > max_rms_seen:
+                        max_rms_seen = rms
+
+                    if not warned_silent and blocks_seen >= 60 and max_rms_seen < 0.0002:
+                        warned_silent = True
+                        if on_status is not None:
+                            on_status(
+                                f"Whisper listening on '{mic_name}' — mic signal is silent (check Windows mic volume/mute)"
+                            )
+
+                    if len(calibration_samples) < 4:
+                        calibration_samples.append(rms)
+                        noise_floor = max(
+                            0.0004,
+                            min(
+                                0.015,
+                                sum(calibration_samples) / len(calibration_samples),
+                            ),
+                        )
+
+                    threshold = max(noise_floor * 1.9, 0.0028)
 
                     if rms >= threshold:
                         if not in_speech:
@@ -932,7 +1026,8 @@ class VoiceRecognitionService:
                                 _flush_and_transcribe()
                         else:
                             noise_floor = max(
-                                0.003, min(0.03, (0.95 * noise_floor) + (0.05 * rms))
+                                0.0004,
+                                min(0.015, (0.92 * noise_floor) + (0.08 * rms)),
                             )
                             pre_roll.append(block)
         except Exception as exc:

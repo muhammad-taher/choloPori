@@ -223,6 +223,37 @@ class _OCRWorker(QThread):
             self.failed.emit(f"Unexpected OCR error: {exc}")
 
 
+class _QuickFetchModelsWorker(QThread):
+    completed = Signal(str, list)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        service: UnifiedAIService,
+        provider: str,
+        target: str = "",
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._service = service
+        self._provider = provider
+        self._target = target
+
+    def run(self) -> None:
+        try:
+            if self._provider == "gemini":
+                models = self._service.fetch_gemini_models()
+            elif self._provider == "ollama":
+                models = self._service.fetch_ollama_models(base_url=self._target)
+            else:
+                models = self._service.fetch_cloudflare_models(account_id=self._target)
+            self.completed.emit(self._provider, models)
+        except (AIServiceError, ApiKeyError) as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:
+            self.failed.emit(f"Could not fetch models: {exc}")
+
+
 class MainWindow(QMainWindow):
     """Main reading workspace combining English editor, Bangla viewer, Read Mode, and AI services."""
 
@@ -288,6 +319,9 @@ class MainWindow(QMainWindow):
         self._ocr_worker: _OCRWorker | None = None
         self._prefetch_worker: _WordPrefetchWorker | None = None
         self._voice_worker: _VoiceListenerWorker | None = None
+        self._quick_fetch_worker: _QuickFetchModelsWorker | None = None
+        self._live_cf_models: list[tuple[str, str]] = []
+        self._live_ollama_models: list[tuple[str, str]] = []
         self._voice_mode_active = False
         self._last_voice_match: tuple[str, int, float] = ("", -1, 0.0)
         self._explain_workers: list[_ExplanationWorker] = []
@@ -635,9 +669,17 @@ class MainWindow(QMainWindow):
         self.model_quick_combo.setMinimumWidth(250)
         self.model_quick_combo.setToolTip("Switch active AI model (configure provider/tokens in Settings)")
         self.model_quick_combo.currentIndexChanged.connect(self._on_quick_model_changed)
+
+        self.refresh_models_btn = QPushButton("Fetch Models")
+        self.refresh_models_btn.setToolTip(
+            "Fetch all live models available for the active AI provider (Gemini, Cloudflare, or Ollama)"
+        )
+        self.refresh_models_btn.clicked.connect(self._on_quick_fetch_models)
+
         self.status_bar.addWidget(self.read_hover_status, 1)
         self.status_bar.addPermanentWidget(self.provider_quick_combo)
         self.status_bar.addPermanentWidget(self.model_quick_combo)
+        self.status_bar.addPermanentWidget(self.refresh_models_btn)
 
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.translate_current_text)
@@ -699,18 +741,26 @@ class MainWindow(QMainWindow):
                 "Instant + Word Links • Easy Bangla via Cloudflare", "google-translate"
             )
             self.model_quick_combo.setEnabled(False)
+            self.refresh_models_btn.setVisible(False)
             self.model_quick_combo.blockSignals(False)
             return
 
         self.model_quick_combo.setEnabled(True)
+        self.refresh_models_btn.setVisible(True)
         if provider == "cloudflare":
-            catalog = SUPPORTED_CLOUDFLARE_MODELS
+            catalog = self._merge_model_catalogs(
+                SUPPORTED_CLOUDFLARE_MODELS, self._live_cf_models
+            )
             active = self.settings.cloudflare_model
         elif provider == "ollama":
-            catalog = SUPPORTED_OLLAMA_MODELS
+            catalog = self._merge_model_catalogs(
+                SUPPORTED_OLLAMA_MODELS, self._live_ollama_models
+            )
             active = self.settings.ollama_model
         else:
-            catalog = SUPPORTED_GEMINI_MODELS
+            catalog = self._merge_model_catalogs(
+                self.ai_service.gemini.cached_live_models, SUPPORTED_GEMINI_MODELS
+            )
             active = self.settings.gemini_model
 
         for model_id, desc in catalog:
@@ -724,6 +774,80 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self.model_quick_combo.setCurrentIndex(idx)
         self.model_quick_combo.blockSignals(False)
+
+    @staticmethod
+    def _merge_model_catalogs(
+        primary: list[tuple[str, str]],
+        secondary: list[tuple[str, str]],
+    ) -> list[tuple[str, str]]:
+        merged: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for model_id, desc in [*primary, *secondary]:
+            if model_id and model_id not in seen:
+                seen.add(model_id)
+                merged.append((model_id, desc))
+        return merged
+
+    def _on_quick_fetch_models(self) -> None:
+        provider = self.settings.ai_provider
+        if provider not in ("gemini", "cloudflare", "ollama"):
+            return
+        if self._quick_fetch_worker and self._quick_fetch_worker.isRunning():
+            return
+        if provider == "gemini" and not self.key_manager.list_keys(provider="gemini"):
+            QMessageBox.information(
+                self,
+                "Gemini Key Needed",
+                "Please add a Gemini API key in Settings first so CholoPori can fetch all available Gemini models.",
+            )
+            return
+        if provider == "cloudflare":
+            if not self.settings.cloudflare_account_id.strip():
+                QMessageBox.information(
+                    self,
+                    "Account ID Needed",
+                    "Please enter your Cloudflare Account ID in Settings first.",
+                )
+                return
+            if not self.key_manager.list_keys(provider="cloudflare"):
+                QMessageBox.information(
+                    self,
+                    "Cloudflare Token Needed",
+                    "Please add a Cloudflare API Token in Settings first.",
+                )
+                return
+
+        target = (
+            self.settings.ollama_base_url
+            if provider == "ollama"
+            else self.settings.cloudflare_account_id
+        )
+        self.refresh_models_btn.setEnabled(False)
+        self.refresh_models_btn.setText("Fetching...")
+        worker = _QuickFetchModelsWorker(self.ai_service, provider, target, self)
+        worker.completed.connect(self._on_quick_fetch_models_done)
+        worker.failed.connect(self._on_quick_fetch_models_failed)
+        self._quick_fetch_worker = worker
+        worker.start()
+
+    def _on_quick_fetch_models_done(self, provider: str, models: list) -> None:
+        self.refresh_models_btn.setEnabled(True)
+        self.refresh_models_btn.setText("Fetch Models")
+        if provider == "gemini":
+            self.ai_service.gemini.cached_live_models = list(models)
+        elif provider == "ollama":
+            self._live_ollama_models = list(models)
+        elif provider == "cloudflare":
+            self._live_cf_models = list(models)
+        self._sync_quick_model_combo()
+        self.read_hover_status.setText(
+            f"Loaded {len(models)} available {provider} models."
+        )
+
+    def _on_quick_fetch_models_failed(self, error_message: str) -> None:
+        self.refresh_models_btn.setEnabled(True)
+        self.refresh_models_btn.setText("Fetch Models")
+        QMessageBox.warning(self, "Could Not Fetch Models", error_message)
 
     def _on_quick_provider_changed(self, _index: int) -> None:
         provider = str(self.provider_quick_combo.currentData() or "cloudflare")
@@ -1679,6 +1803,8 @@ class MainWindow(QMainWindow):
             self._translation_worker.wait(2000)
         if self._ocr_worker and self._ocr_worker.isRunning():
             self._ocr_worker.wait(2000)
+        if self._quick_fetch_worker and self._quick_fetch_worker.isRunning():
+            self._quick_fetch_worker.wait(1000)
         if self._prefetch_worker and self._prefetch_worker.isRunning():
             if not self._prefetch_worker.wait(1000):
                 self._prefetch_worker.setParent(None)
