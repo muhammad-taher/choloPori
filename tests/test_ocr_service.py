@@ -59,3 +59,28 @@ def test_multi_image_ocr_and_error_validation(tmp_path):
     bad_ext.write_bytes(b"%PDF")
     with pytest.raises(OCRError, match="Unsupported image format"):
         svc.extract_text(bad_ext)
+
+
+def test_rapidocr_supports_modern_and_legacy_outputs(tmp_path):
+    img = tmp_path / "doc.png"
+    img.write_bytes(b"fake")
+
+    class _ModernOut:
+        boxes = [
+            [[10, 10], [80, 10], [80, 30], [10, 30]],
+            [[90, 12], [170, 12], [170, 32], [90, 32]],
+        ]
+        txts = ["Morning", "readers"]
+
+    svc = OCRService()
+    svc._rapidocr_engine = lambda _p: _ModernOut()
+    assert svc._run_rapidocr(img) == "Morning readers"
+
+    svc._rapidocr_engine = lambda _p: (
+        [
+            [[[10, 10], [80, 10], [80, 30], [10, 30]], "Hello", 0.99],
+            [[[10, 60], [80, 60], [80, 80], [10, 80]], "world", 0.98],
+        ],
+        [0.1],
+    )
+    assert svc._run_rapidocr(img) == "Hello\n\nworld"

@@ -302,24 +302,42 @@ class OCRService:
         return proc.stdout
 
     def _run_rapidocr(self, image_path: Path) -> str:
-        try:
-            from rapidocr_onnxruntime import RapidOCR
-        except ImportError as exc:
-            raise OCRError("RapidOCR is not installed.") from exc
-
         if self._rapidocr_engine is None:
-            self._rapidocr_engine = RapidOCR()
+            rapid_cls = None
+            try:
+                from rapidocr import RapidOCR as rapid_cls
+            except ImportError:
+                try:
+                    from rapidocr_onnxruntime import RapidOCR as rapid_cls
+                except ImportError as exc:
+                    raise OCRError("RapidOCR is not installed.") from exc
+            self._rapidocr_engine = rapid_cls()
 
-        result, _ = self._rapidocr_engine(str(image_path))
-        if not result:
+        raw_out = self._rapidocr_engine(str(image_path))
+        if raw_out is None:
+            return ""
+
+        items: list[tuple[Any, str]] = []
+        if hasattr(raw_out, "boxes") and hasattr(raw_out, "txts"):
+            out_boxes = getattr(raw_out, "boxes", None)
+            out_txts = getattr(raw_out, "txts", None)
+            if out_boxes is not None and out_txts is not None:
+                for pts, txt in zip(out_boxes, out_txts):
+                    items.append((pts, str(txt)))
+        else:
+            result = raw_out[0] if isinstance(raw_out, tuple) else raw_out
+            if result:
+                for item in result:
+                    if item and len(item) >= 2:
+                        items.append((item[0], str(item[1])))
+
+        if not items:
             return ""
 
         boxes: list[tuple[float, float, float, str]] = []
-        for item in result:
-            if not item or len(item) < 2:
-                continue
-            pts, text = item[0], str(item[1]).strip()
-            if not text or not pts:
+        for pts, raw_text in items:
+            text = raw_text.strip()
+            if not text or pts is None or len(pts) == 0:
                 continue
             ys = [float(p[1]) for p in pts]
             xs = [float(p[0]) for p in pts]
