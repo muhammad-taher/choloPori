@@ -12,16 +12,20 @@ from cholopori.models import ApiKeyStatus
 
 
 class _FakeModels:
-    def __init__(self, handler):
+    def __init__(self, handler, list_models=None):
         self._handler = handler
+        self._list_models = list_models or []
 
     def generate_content(self, model, contents, config=None):
         return self._handler(model, contents, config)
 
+    def list(self):
+        return list(self._list_models)
+
 
 class _FakeClient:
-    def __init__(self, handler):
-        self.models = _FakeModels(handler)
+    def __init__(self, handler, list_models=None):
+        self.models = _FakeModels(handler, list_models=list_models)
 
 
 def test_translate_and_easy_bangla_structured(tmp_path):
@@ -136,3 +140,47 @@ def test_503_persistent_does_not_mark_key_broken(tmp_path):
     assert "high demand (503)" in str(exc_info.value)
     assert "API key is fine" in str(exc_info.value)
     assert mgr.list_keys()[0].status == ApiKeyStatus.UNTESTED
+
+
+def test_gemini_fetch_available_models_filters_and_strips_prefix(tmp_path):
+    db = DatabaseManager(tmp_path / "gem_list.db")
+    mgr = ApiKeyManager(db, vault_key_path=tmp_path / "vault.key", use_keyring=False)
+    mgr.add_key("AIzaSyModelListKey1234567890", provider="gemini")
+
+    fake_models = [
+        SimpleNamespace(
+            name="models/gemini-2.5-pro",
+            display_name="Gemini 2.5 Pro",
+            description="Reasoning model",
+            supported_actions=["generateContent"],
+        ),
+        SimpleNamespace(
+            name="models/gemini-3.0-flash",
+            display_name="Gemini 3.0 Flash",
+            description="Next-gen fast model",
+            supported_actions=["generateContent"],
+        ),
+        SimpleNamespace(
+            name="models/text-embedding-004",
+            display_name="Text Embedding 004",
+            description="Embedding only",
+            supported_actions=["embedContent"],
+        ),
+        SimpleNamespace(
+            name="models/imagen-3.0-generate-002",
+            display_name="Imagen 3",
+            description="Image generation",
+            supported_actions=["generateContent"],
+        ),
+    ]
+
+    service = GeminiService(
+        mgr,
+        client_factory=lambda _: _FakeClient(lambda *a, **k: None, list_models=fake_models),
+    )
+    models = service.fetch_available_models()
+    ids = [m[0] for m in models]
+
+    assert ids == ["gemini-2.5-pro", "gemini-3.0-flash"]
+    assert "Gemini 3.0 Flash" in models[1][1]
+    assert service.cached_live_models == models

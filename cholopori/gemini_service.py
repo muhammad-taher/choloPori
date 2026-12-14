@@ -22,7 +22,7 @@ from cholopori.ai_common import (
     parse_translation_response,
 )
 from cholopori.alignment_engine import build_aligned_document
-from cholopori.api_key_manager import ApiKeyManager, redact_secrets
+from cholopori.api_key_manager import ApiKeyError, ApiKeyManager, redact_secrets
 from cholopori.config import DEFAULT_GEMINI_MODEL
 from cholopori.models import (
     DifficultWordItem,
@@ -53,6 +53,7 @@ class GeminiService:
         self.model_name = model_name or DEFAULT_GEMINI_MODEL
         self._client_factory = client_factory or (lambda api_key: genai.Client(api_key=api_key))
         self._retry_sleep = retry_sleep or time.sleep
+        self.cached_live_models: list[tuple[str, str]] = []
 
     def set_model(self, model_name: str) -> None:
         """Update the active Gemini model name."""
@@ -293,3 +294,75 @@ class GeminiService:
             except GeminiServiceError as user_err:
                 return False, str(user_err)
             return False, "Verification failed."
+
+    def fetch_available_models(self) -> list[tuple[str, str]]:
+        """
+        Fetch all available text/translation Gemini models for the user's API key.
+        Returns a list of `(model_id, description)` tuples.
+        """
+        try:
+            record, secret = self._key_manager.select_key(
+                round_robin=False, provider="gemini"
+            )
+        except ApiKeyError as exc:
+            if not self._key_manager.list_keys(provider="gemini"):
+                raise GeminiServiceError(
+                    "Please add a Gemini API key first to fetch available Gemini models."
+                ) from exc
+            raise
+
+        results: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        skip_markers = ("embedding", "imagen", "veo", "aqa", "tts", "robotics")
+
+        try:
+            client = self._client_factory(secret)
+            for model in client.models.list():
+                raw_name = str(getattr(model, "name", "") or "").strip()
+                if not raw_name:
+                    continue
+                model_id = raw_name[7:] if raw_name.startswith("models/") else raw_name
+                if not model_id or model_id in seen:
+                    continue
+
+                actions = (
+                    getattr(model, "supported_actions", None)
+                    or getattr(model, "supported_generation_methods", None)
+                )
+                if actions:
+                    normalized_actions = [str(a).lower() for a in actions]
+                    if "generatecontent" not in normalized_actions:
+                        continue
+
+                low_id = model_id.lower()
+                if any(marker in low_id for marker in skip_markers):
+                    continue
+
+                seen.add(model_id)
+                display_name = str(getattr(model, "display_name", "") or "").strip()
+                desc_raw = (
+                    str(getattr(model, "description", "") or "")
+                    .strip()
+                    .replace("\n", " ")
+                )
+                if len(desc_raw) > 80:
+                    desc_raw = desc_raw[:77].rstrip() + "..."
+                if display_name and desc_raw and display_name.lower() != desc_raw.lower():
+                    label = f"{display_name} — {desc_raw}"
+                else:
+                    label = display_name or desc_raw or model_id
+                results.append((model_id, label))
+        except GeminiServiceError:
+            raise
+        except Exception as exc:
+            self._classify_and_raise(record.key_id, exc)
+            raise  # unreachable
+
+        if not results:
+            raise GeminiServiceError(
+                "No generateContent-capable Gemini models were returned for this API key."
+            )
+
+        self._key_manager.mark_success(record.key_id)
+        self.cached_live_models = results
+        return results

@@ -181,3 +181,6 @@ class UnifiedAIService:
         if base_url.strip():
             self.ollama.set_base_url(base_url)
         return self.ollama.fetch_available_models()
+
+    def fetch_gemini_models(self) -> list[tuple[str, str]]:
+        return self.gemini.fetch_available_models()
