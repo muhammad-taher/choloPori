@@ -42,7 +42,7 @@ if (-not (Test-Path $VenvPython)) {
     Write-Host "[1/6] Using existing virtual environment..."
 }
 
-Write-Host "[2/6] Installing dependencies (PySide6, PyInstaller, RapidOCR)..."
+Write-Host "[2/6] Installing dependencies (PySide6, PyInstaller, RapidOCR, faster-whisper)..."
 & $VenvPython -m pip install --upgrade pip --quiet
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

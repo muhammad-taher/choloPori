@@ -15,7 +15,16 @@ datas = [
 ]
 binaries = []
 
-for pkg in ("rapidocr_onnxruntime", "onnxruntime"):
+for pkg in (
+    "rapidocr_onnxruntime",
+    "onnxruntime",
+    "faster_whisper",
+    "ctranslate2",
+    "sounddevice",
+    "_sounddevice_data",
+    "tokenizers",
+    "av",
+):
     try:
         datas.extend(collect_data_files(pkg))
     except Exception:
@@ -30,6 +39,13 @@ hiddenimports = [
     "win32timezone",
     "rapidocr_onnxruntime",
     "onnxruntime",
+    "faster_whisper",
+    "ctranslate2",
+    "sounddevice",
+    "numpy",
+    "av",
+    "tokenizers",
+    "huggingface_hub",
 ]
 
 a = Analysis(
