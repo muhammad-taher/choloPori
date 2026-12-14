@@ -16,6 +16,7 @@ datas = [
 binaries = []
 
 for pkg in (
+    "rapidocr",
     "rapidocr_onnxruntime",
     "onnxruntime",
     "faster_whisper",
@@ -37,6 +38,7 @@ for pkg in (
 hiddenimports = [
     "keyring.backends.Windows",
     "win32timezone",
+    "rapidocr",
     "rapidocr_onnxruntime",
     "onnxruntime",
     "faster_whisper",

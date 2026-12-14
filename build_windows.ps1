@@ -52,6 +52,21 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $VenvPython -m pip install -r (Join-Path $ScriptDir "packaging\windows\requirements-windows.txt") --quiet
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+& $VenvPython -m pip install "rapidocr>=2.0.0" onnxruntime --quiet 2>&1 | Out-Null
+$ocrExit = $LASTEXITCODE
+if ($ocrExit -ne 0) {
+    & $VenvPython -m pip install "rapidocr-onnxruntime>=1.3.0" --quiet 2>&1 | Out-Null
+    $ocrExit = $LASTEXITCODE
+}
+$ErrorActionPreference = $prevPref
+if ($ocrExit -eq 0) {
+    Write-Host "    RapidOCR offline engine installed."
+} else {
+    Write-Host "    Optional RapidOCR skipped for this Python version; using built-in Windows 10/11 OCR instead." -ForegroundColor Yellow
+}
+
 Write-Host "[3/6] Generating Windows app icon (.ico & .png)..."
 & $VenvPython (Join-Path $ScriptDir "packaging\generate_icon.py") --out (Join-Path $ScriptDir "build\icons")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
