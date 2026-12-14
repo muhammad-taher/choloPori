@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import collections
 import difflib
 import hashlib
+import importlib.util
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -13,11 +16,36 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from cholopori.config import get_app_data_dir, get_bundled_helper_path
 
 _EN_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:['\u2019-][A-Za-z0-9]+)*")
+DEFAULT_WHISPER_MODEL = os.environ.get("CHOLOPORI_WHISPER_MODEL", "base.en")
+
+_WHISPER_HALLUCINATIONS: set[str] = {
+    "thank you",
+    "thanks for watching",
+    "thank you for watching",
+    "thank you so much",
+    "subscribe",
+    "bye",
+    "you",
+    "okay",
+    "subtitles by",
+}
+
+
+def _extract_whisper_words(text: str) -> list[str]:
+    """Extract spoken English tokens from Whisper output while dropping silence hallucinations."""
+    normalized = " ".join(text.strip().lower().strip(".,!?;:\"'`~()[]{}").split())
+    if not normalized:
+        return []
+    if normalized in _WHISPER_HALLUCINATIONS or normalized.startswith(
+        ("thanks for watching", "thank you for watching", "subtitles by")
+    ):
+        return []
+    return _EN_TOKEN_RE.findall(text)
 
 
 class VoiceServiceError(Exception):
@@ -239,6 +267,11 @@ final class ContinuousVoiceListener {
     var configObserver: NSObjectProtocol?
     var taskID: UInt64 = 0
     var recoverableRetryCount = 0
+    var immediateFailureCount = 0
+    var useOnDevice: Bool
+    var taskStartTime: CFAbsoluteTime = 0
+    var taskReceivedSpeech = false
+    var isReconfiguringAudio = false
     var lastSegmentCount = 0
     var lastTailWord = ""
     var stopping = false
@@ -246,16 +279,26 @@ final class ContinuousVoiceListener {
     init(recognizer: SFSpeechRecognizer, hints: [String]) {
         self.recognizer = recognizer
         self.hints = hints
+        self.useOnDevice = recognizer.supportsOnDeviceRecognition
     }
 
     func installAudioTapAndStartEngine(emitStartupErrors: Bool) -> Bool {
+        if !emitStartupErrors && isReconfiguringAudio {
+            return false
+        }
+        isReconfiguringAudio = true
+        defer { isReconfiguringAudio = false }
+
         if audioEngine.isRunning {
             audioEngine.stop()
         }
         let inputNode = audioEngine.inputNode
         inputNode.removeTap(onBus: 0)
+        if !emitStartupErrors {
+            audioEngine.reset()
+        }
 
-        let format = inputNode.outputFormat(forBus: 0)
+        let format = audioEngine.inputNode.outputFormat(forBus: 0)
         if format.sampleRate == 0 || format.channelCount == 0 {
             if emitStartupErrors {
                 emitError("No active microphone input device was found.")
@@ -264,7 +307,7 @@ final class ContinuousVoiceListener {
             return false
         }
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        audioEngine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self = self else { return }
             self.requestLock.lock()
             let req = self.currentRequest
@@ -365,7 +408,7 @@ final class ContinuousVoiceListener {
             }
         }
 
-        emitJSON(["type": "ready", "on_device": recognizer.supportsOnDeviceRecognition])
+        emitJSON(["type": "ready", "on_device": useOnDevice])
         beginRecognitionTask()
     }
 
@@ -383,6 +426,8 @@ final class ContinuousVoiceListener {
 
         taskID &+= 1
         let myTaskID = taskID
+        taskStartTime = CFAbsoluteTimeGetCurrent()
+        taskReceivedSpeech = false
 
         requestLock.lock()
         let oldRequest = currentRequest
@@ -399,9 +444,7 @@ final class ContinuousVoiceListener {
 
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
-        if recognizer.supportsOnDeviceRecognition {
-            req.requiresOnDeviceRecognition = true
-        }
+        req.requiresOnDeviceRecognition = useOnDevice
         if !hints.isEmpty {
             req.contextualStrings = Array(hints.prefix(250))
         }
@@ -417,6 +460,8 @@ final class ContinuousVoiceListener {
                 if let res = result {
                     let segments = res.bestTranscription.segments.map { $0.substring }
                     if !segments.isEmpty {
+                        self.taskReceivedSpeech = true
+                        self.immediateFailureCount = 0
                         self.recoverableRetryCount = 0
                         var delta: [String] = []
                         if segments.count > self.lastSegmentCount {
@@ -442,14 +487,34 @@ final class ContinuousVoiceListener {
                 }
 
                 if let err = error as NSError? {
-                    if self.isRecoverableSpeechError(err) {
-                        self.recoverableRetryCount += 1
-                        let delay = min(2.0, 0.25 * Double(self.recoverableRetryCount))
-                        self.scheduleRestart(delay: delay)
+                    let elapsed = CFAbsoluteTimeGetCurrent() - self.taskStartTime
+                    if !self.taskReceivedSpeech && elapsed < 2.0 {
+                        if self.useOnDevice {
+                            self.useOnDevice = false
+                            self.immediateFailureCount = 0
+                            emitJSON(["type": "ready", "on_device": false])
+                            self.scheduleRestart(delay: 0.2)
+                        } else {
+                            self.immediateFailureCount += 1
+                            if self.immediateFailureCount >= 3 {
+                                emitError("Speech recognition failed (\(err.domain) #\(err.code)): \(err.localizedDescription)")
+                                self.stop()
+                                exit(7)
+                            } else {
+                                self.scheduleRestart(delay: 0.35)
+                            }
+                        }
                     } else {
-                        emitError("Speech recognition error: \(err.localizedDescription)")
-                        self.stop()
-                        exit(7)
+                        self.immediateFailureCount = 0
+                        if self.isRecoverableSpeechError(err) {
+                            self.recoverableRetryCount += 1
+                            let delay = min(2.0, 0.25 * Double(self.recoverableRetryCount))
+                            self.scheduleRestart(delay: delay)
+                        } else {
+                            emitError("Speech recognition error: \(err.localizedDescription)")
+                            self.stop()
+                            exit(7)
+                        }
                     }
                 }
             }
@@ -563,16 +628,19 @@ try {
 $loadedHints = $false
 if ($HintsFile -and (Test-Path -LiteralPath $HintsFile)) {
     try {
-        $rawWords = Get-Content -LiteralPath $HintsFile -Encoding UTF8 |
+        $rawWords = @(Get-Content -LiteralPath $HintsFile -Encoding UTF8 |
             ForEach-Object { $_.Trim() } |
             Where-Object { $_ -ne "" } |
-            Select-Object -First 250
-        if ($rawWords -and $rawWords.Count -gt 0) {
+            Select-Object -First 250)
+        if ($rawWords.Count -gt 0) {
             $choices = New-Object System.Speech.Recognition.Choices
             foreach ($w in $rawWords) {
                 $choices.Add($w)
             }
             $gb = New-Object System.Speech.Recognition.GrammarBuilder($choices)
+            if ($engine.RecognizerInfo -and $engine.RecognizerInfo.Culture) {
+                $gb.Culture = $engine.RecognizerInfo.Culture
+            }
             $hintGrammar = New-Object System.Speech.Recognition.Grammar($gb)
             $hintGrammar.Weight = 0.85
             $engine.LoadGrammar($hintGrammar)
@@ -595,6 +663,8 @@ try {
 }
 
 try {
+    $engine.InitialSilenceTimeout = [TimeSpan]::Zero
+    $engine.BabbleTimeout = [TimeSpan]::Zero
     $engine.SetInputToDefaultAudioDevice()
 } catch {
     Emit-VoiceJson @{ type = "error"; message = ("No active Windows microphone input device was found: " + $_.Exception.Message) }
@@ -643,7 +713,7 @@ try {
                 if ($delta.Count -gt 0) {
                     Emit-VoiceJson @{
                         type = "words"
-                        words = $delta
+                        words = @($delta)
                         transcript = $trimmed
                     }
                 }
@@ -707,18 +777,170 @@ StreamRunnerFn = Callable[
 
 class VoiceRecognitionService:
     """
-    Continuous English speech-to-word service using macOS Apple Speech framework
-    (on-device when available) with clean background subprocess management.
+    Continuous English speech-to-word service using macOS Apple Speech framework,
+    local Whisper (`faster-whisper` + `sounddevice`) on Windows/Linux, or Windows Speech fallback.
     """
 
     def __init__(
         self,
         stream_runner: StreamRunnerFn | None = None,
         cache_dir: Path | None = None,
+        whisper_model_name: str = DEFAULT_WHISPER_MODEL,
+        whisper_cache_dir: Path | None = None,
     ) -> None:
         self._stream_runner = stream_runner
         self._cache_dir = cache_dir or (get_app_data_dir() / "voice_bin")
         self._compile_lock = threading.Lock()
+        self._whisper_model_name = (whisper_model_name or DEFAULT_WHISPER_MODEL).strip()
+        self._whisper_cache_dir = whisper_cache_dir or (get_app_data_dir() / "whisper_models")
+        self._whisper_model: Any | None = None
+        self._whisper_lock = threading.Lock()
+
+    def _whisper_available(self) -> bool:
+        return (
+            importlib.util.find_spec("faster_whisper") is not None
+            and importlib.util.find_spec("sounddevice") is not None
+            and importlib.util.find_spec("numpy") is not None
+        )
+
+    def _load_whisper_model(self, on_status: Callable[[str], None] | None) -> Any:
+        with self._whisper_lock:
+            if self._whisper_model is not None:
+                return self._whisper_model
+
+            self._whisper_cache_dir.mkdir(parents=True, exist_ok=True)
+            if on_status is not None:
+                on_status(
+                    f"Loading local Whisper ({self._whisper_model_name}) — first run downloads ~145 MB..."
+                )
+            from faster_whisper import WhisperModel
+
+            model = WhisperModel(
+                self._whisper_model_name,
+                device="cpu",
+                compute_type="int8",
+                download_root=str(self._whisper_cache_dir),
+            )
+            self._whisper_model = model
+            return model
+
+    def _run_whisper_session(
+        self,
+        stop_event: threading.Event,
+        contextual_words: list[str],
+        on_ready: Callable[[bool], None],
+        on_words: Callable[[list[str]], None],
+        on_error: Callable[[str], None],
+        on_status: Callable[[str], None] | None = None,
+    ) -> None:
+        try:
+            model = self._load_whisper_model(on_status)
+        except Exception as exc:
+            if not stop_event.is_set():
+                on_error(f"Could not load local Whisper model: {exc}")
+            return
+
+        if stop_event.is_set():
+            return
+
+        try:
+            import numpy as np
+            import sounddevice as sd
+        except Exception as exc:
+            if not stop_event.is_set():
+                on_error(f"Microphone audio capture failed to initialize: {exc}")
+            return
+
+        audio_queue: queue.Queue[Any] = queue.Queue(maxsize=200)
+        initial_prompt = " ".join(contextual_words[:120]).strip() or None
+
+        def _audio_callback(indata: Any, _frames: int, _time_info: Any, status: Any) -> None:
+            if stop_event.is_set():
+                return
+            try:
+                audio_queue.put_nowait(indata[:, 0].copy())
+            except queue.Full:
+                pass
+
+        try:
+            with sd.InputStream(
+                samplerate=16000,
+                channels=1,
+                dtype="float32",
+                blocksize=1600,
+                callback=_audio_callback,
+            ):
+                on_ready(True)
+                pre_roll: collections.deque[Any] = collections.deque(maxlen=2)
+                speech_chunks: list[Any] = []
+                in_speech = False
+                silent_blocks = 0
+                noise_floor = 0.008
+
+                def _flush_and_transcribe() -> None:
+                    nonlocal speech_chunks, in_speech, silent_blocks
+                    if not speech_chunks:
+                        return
+                    audio = np.concatenate(speech_chunks).astype(np.float32, copy=False)
+                    speech_chunks = []
+                    in_speech = False
+                    silent_blocks = 0
+                    if stop_event.is_set() or audio.size < 3200:
+                        return
+                    segments, _ = model.transcribe(
+                        audio,
+                        language="en",
+                        beam_size=1,
+                        best_of=1,
+                        temperature=0.0,
+                        condition_on_previous_text=False,
+                        vad_filter=False,
+                        initial_prompt=initial_prompt,
+                    )
+                    text = " ".join(getattr(seg, "text", "") for seg in segments).strip()
+                    words = _extract_whisper_words(text)
+                    if words and not stop_event.is_set():
+                        on_words(words)
+
+                while not stop_event.is_set():
+                    try:
+                        block = audio_queue.get(timeout=0.15)
+                    except queue.Empty:
+                        if in_speech:
+                            silent_blocks += 1
+                            if silent_blocks >= 4:
+                                _flush_and_transcribe()
+                        continue
+
+                    rms = float(np.sqrt(np.mean(block * block)))
+                    threshold = max(noise_floor * 2.4, 0.011)
+
+                    if rms >= threshold:
+                        if not in_speech:
+                            in_speech = True
+                            speech_chunks.extend(pre_roll)
+                            pre_roll.clear()
+                        speech_chunks.append(block)
+                        silent_blocks = 0
+                        if len(speech_chunks) >= 26:
+                            _flush_and_transcribe()
+                    else:
+                        if in_speech:
+                            speech_chunks.append(block)
+                            silent_blocks += 1
+                            if silent_blocks >= 4 or len(speech_chunks) >= 26:
+                                _flush_and_transcribe()
+                        else:
+                            noise_floor = max(
+                                0.003, min(0.03, (0.95 * noise_floor) + (0.05 * rms))
+                            )
+                            pre_roll.append(block)
+        except Exception as exc:
+            if not stop_event.is_set():
+                on_error(
+                    f"Voice Mode microphone error: {exc}. "
+                    "Check Windows Settings -> Privacy & security -> Microphone and confirm an active mic is connected."
+                )
 
     def _find_swiftc(self) -> str | None:
         if sys.platform != "darwin":
@@ -810,10 +1032,39 @@ class VoiceRecognitionService:
         on_ready: Callable[[bool], None],
         on_words: Callable[[list[str]], None],
         on_error: Callable[[str], None],
+        *,
+        on_status: Callable[[str], None] | None = None,
     ) -> None:
         """Run a continuous listening session until `stop_event` is set or an error occurs."""
         if self._stream_runner is not None:
             self._stream_runner(stop_event, contextual_words, on_ready, on_words, on_error)
+            return
+
+        if sys.platform.startswith("win") and self._whisper_available():
+            self._run_whisper_session(
+                stop_event=stop_event,
+                contextual_words=contextual_words,
+                on_ready=on_ready,
+                on_words=on_words,
+                on_error=on_error,
+                on_status=on_status,
+            )
+            return
+
+        if not sys.platform == "darwin" and not sys.platform.startswith("win"):
+            if self._whisper_available():
+                self._run_whisper_session(
+                    stop_event=stop_event,
+                    contextual_words=contextual_words,
+                    on_ready=on_ready,
+                    on_words=on_words,
+                    on_error=on_error,
+                    on_status=on_status,
+                )
+            else:
+                on_error(
+                    "Voice Mode requires faster-whisper + sounddevice on Linux (or macOS Apple Speech)."
+                )
             return
 
         hints_file: Path | None = None
@@ -896,6 +1147,8 @@ class VoiceRecognitionService:
                     on_ready(bool(event.get("on_device", False)))
                 elif etype == "words":
                     words = event.get("words")
+                    if isinstance(words, str) and words.strip():
+                        words = [words]
                     if isinstance(words, list) and words:
                         on_words([str(w) for w in words if str(w).strip()])
                 elif etype == "error":

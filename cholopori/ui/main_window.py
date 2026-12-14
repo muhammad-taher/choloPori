@@ -177,6 +177,7 @@ class _VoiceListenerWorker(QThread):
     ready = Signal(bool)
     wordsHeard = Signal(list)
     errorOccurred = Signal(str)
+    statusUpdated = Signal(str)
 
     def __init__(
         self,
@@ -199,6 +200,7 @@ class _VoiceListenerWorker(QThread):
             on_ready=lambda on_dev: self.ready.emit(on_dev),
             on_words=lambda words: self.wordsHeard.emit(words),
             on_error=lambda msg: self.errorOccurred.emit(msg),
+            on_status=lambda msg: self.statusUpdated.emit(msg),
         )
 
 
@@ -1141,6 +1143,7 @@ class MainWindow(QMainWindow):
             worker.ready.connect(self._on_voice_ready)
             worker.wordsHeard.connect(self._on_voice_words_heard)
             worker.errorOccurred.connect(self._on_voice_error)
+            worker.statusUpdated.connect(self._on_voice_status)
             self._voice_worker = worker
             worker.start()
         else:
@@ -1157,6 +1160,11 @@ class MainWindow(QMainWindow):
             if worker.isRunning():
                 if not worker.wait(2500):
                     worker.setParent(None)
+
+    def _on_voice_status(self, message: str) -> None:
+        if not self._voice_mode_active:
+            return
+        self.read_hover_status.setText(message)
 
     def _on_voice_ready(self, on_device: bool) -> None:
         if not self._voice_mode_active:
@@ -1175,6 +1183,11 @@ class MainWindow(QMainWindow):
         anchor = self._last_hovered_pos if self._last_hovered_pos >= 0 else None
         matched = find_spoken_word_match(source_text, vis_range, words, anchor_pos=anchor)
         if matched is None:
+            heard_preview = " ".join(words[-4:]).strip()
+            if heard_preview:
+                self.read_hover_status.setText(
+                    f'Voice heard: "{heard_preview}" (not visible on left)'
+                )
             return
 
         w_start, _w_end, matched_word = matched
