@@ -1,12 +1,14 @@
 """Tests for continuous Voice Mode word matching and macOS Speech helper compilation."""
 
 import sys
+import threading
 
 import pytest
 
 from cholopori.voice_service import (
     _VOICE_SWIFT_SOURCE,
     VoiceRecognitionService,
+    _extract_whisper_words,
     extract_visible_hints,
     find_spoken_word_match,
 )
@@ -74,3 +76,49 @@ def test_voice_swift_source_guards_stale_cancellation():
     assert "301" in _VOICE_SWIFT_SOURCE
     assert "kLSRErrorDomain" in _VOICE_SWIFT_SOURCE
     assert "AVAudioEngineConfigurationChange" in _VOICE_SWIFT_SOURCE
+    assert "useOnDevice" in _VOICE_SWIFT_SOURCE
+    assert "immediateFailureCount" in _VOICE_SWIFT_SOURCE
+    assert "isReconfiguringAudio" in _VOICE_SWIFT_SOURCE
+
+
+def test_extract_whisper_words_filters_hallucinations():
+    assert _extract_whisper_words("Morning newspaper editorial.") == [
+        "Morning",
+        "newspaper",
+        "editorial",
+    ]
+    assert _extract_whisper_words("Thank you.") == []
+    assert _extract_whisper_words("Thanks for watching!") == []
+    assert _extract_whisper_words("thank you so much.") == []
+    assert _extract_whisper_words("   ") == []
+
+
+def test_windows_prefers_whisper_when_available(monkeypatch, tmp_path):
+    svc = VoiceRecognitionService(cache_dir=tmp_path / "voice_bin")
+    called = {"whisper": False}
+
+    def fake_whisper(**kwargs):
+        called["whisper"] = True
+        kwargs["on_ready"](True)
+        kwargs["on_words"](["newspaper"])
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(svc, "_whisper_available", lambda: True)
+    monkeypatch.setattr(svc, "_run_whisper_session", fake_whisper)
+
+    stop_event = threading.Event()
+    ready_flags = []
+    heard = []
+    errors = []
+    svc.run_session(
+        stop_event=stop_event,
+        contextual_words=["newspaper"],
+        on_ready=ready_flags.append,
+        on_words=heard.extend,
+        on_error=errors.append,
+    )
+
+    assert called["whisper"] is True
+    assert ready_flags == [True]
+    assert heard == ["newspaper"]
+    assert errors == []

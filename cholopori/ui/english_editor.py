@@ -212,7 +212,7 @@ class EnglishReadingEditor(BaseReadingTextEdit):
         start = utf16_offset_to_python_index(text, top_cur.position())
         end = utf16_offset_to_python_index(text, bot_cur.position())
 
-        if end < start:
+        if end <= start:
             return 0, len(text)
         # Expand to include the full word at the end of the last visible line
         while end < len(text) and text[end].isalnum():
