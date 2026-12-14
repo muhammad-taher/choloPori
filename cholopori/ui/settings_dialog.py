@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import os
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QFontDatabase
@@ -419,6 +420,8 @@ class SettingsDialog(QDialog):
         self._live_gemini_models: list[tuple[str, str]] = list(
             self._ai_service.gemini.cached_live_models
         )
+        self._gemini_auto_fetch_started = False
+        self._allow_auto_fetch_gemini = os.environ.get("PYTEST_CURRENT_TEST") is None
         self._last_provider_id = self._settings.ai_provider
 
         root = QVBoxLayout(self)
@@ -560,7 +563,7 @@ class SettingsDialog(QDialog):
         self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.fetch_models_btn = QPushButton("Fetch Live Models")
         self.fetch_models_btn.setToolTip(
-            "Fetch all available models from Gemini, Cloudflare Workers AI, or Local Ollama"
+            "Fetch hosted Cloudflare models or locally installed Ollama models"
         )
         self.fetch_models_btn.clicked.connect(self._on_fetch_models)
         model_row.addWidget(self.model_combo, 1)
@@ -704,7 +707,7 @@ class SettingsDialog(QDialog):
         self.cf_account_input.setVisible(uses_cf)
         self.ollama_url_label.setVisible(is_ollama)
         self.ollama_url_input.setVisible(is_ollama)
-        self.fetch_models_btn.setVisible(True)
+        self.fetch_models_btn.setVisible(uses_cf or is_ollama)
 
         if provider == "google_translate":
             self.cf_account_label.setText("Cloudflare Account ID (Easy Bangla):")
@@ -740,18 +743,42 @@ class SettingsDialog(QDialog):
             self.add_key_btn.setText("Add Token")
         else:
             self.model_label.setText("Model:")
-            self.fetch_models_btn.setText("Fetch Live Models")
-            self.fetch_models_btn.setToolTip(
-                "Fetch all available Gemini models from Google AI using your Gemini API key"
-            )
             self.provider_hint_label.setText(
-                "Optional Google Gemini API mode. Paste a Gemini API key below and click Fetch Live Models to list all available Gemini models."
+                "Google Gemini API mode. Available Gemini models load automatically into the dropdown once a Gemini API key is added."
             )
             self.new_label_input.setPlaceholderText("Label (e.g. Personal Gemini)")
             self.new_key_input.setPlaceholderText("Paste your Gemini API key (AIza...)")
             self.add_key_btn.setText("Add Key")
 
         self._populate_models_combo(provider)
+        if provider == "gemini":
+            self._auto_fetch_gemini_models_if_needed()
+
+    def _auto_fetch_gemini_models_if_needed(self, *, force: bool = False) -> None:
+        if not force and (
+            not self._allow_auto_fetch_gemini
+            or self._gemini_auto_fetch_started
+            or self._live_gemini_models
+        ):
+            return
+        if not self._key_manager.list_keys(provider="gemini"):
+            return
+        if self._fetch_models_worker and self._fetch_models_worker.isRunning():
+            return
+        self._gemini_auto_fetch_started = True
+        worker = _FetchModelsWorker(self._ai_service, "gemini", "", self)
+        worker.completed.connect(self._on_gemini_auto_fetch_done)
+        worker.failed.connect(lambda _err: None)
+        self._fetch_models_worker = worker
+        worker.start()
+
+    def _on_gemini_auto_fetch_done(self, _provider: str, models: list) -> None:
+        self._live_gemini_models = list(models)
+        self._ai_service.gemini.cached_live_models = list(models)
+        if self._current_provider_id() == "gemini":
+            current_sel = self._selected_model_id(provider_override="gemini")
+            self._settings.gemini_model = current_sel
+            self._populate_models_combo("gemini")
 
     def _on_provider_changed(self, _index: int) -> None:
         prev_model = self._selected_model_id(provider_override=self._last_provider_id)
@@ -906,6 +933,12 @@ class SettingsDialog(QDialog):
         self._apply_changes()
         self.accept()
 
+    def done(self, result: int) -> None:
+        if self._fetch_models_worker and self._fetch_models_worker.isRunning():
+            if not self._fetch_models_worker.wait(500):
+                self._fetch_models_worker.setParent(None)
+        super().done(result)
+
     def _refresh_keys_table(self) -> None:
         records = self._key_manager.list_keys()
         self.keys_table.setRowCount(len(records))
@@ -959,6 +992,8 @@ class SettingsDialog(QDialog):
             self.new_key_input.clear()
             self.new_label_input.clear()
             self._refresh_keys_table()
+            if key_provider == "gemini":
+                self._auto_fetch_gemini_models_if_needed(force=self._allow_auto_fetch_gemini)
         except ApiKeyError as exc:
             QMessageBox.warning(self, "Invalid API Token / Key", str(exc))
 

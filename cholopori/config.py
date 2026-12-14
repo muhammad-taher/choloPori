@@ -91,6 +91,8 @@ SUPPORTED_GEMINI_MODELS: list[tuple[str, str]] = [
     ("gemini-2.5-flash", "Gemini 2.5 Flash — Fast, accurate & cost-effective (Recommended)"),
     ("gemini-2.5-pro", "Gemini 2.5 Pro — Deepest literary & nuanced translation"),
     ("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite — Ultra-lightweight & rapid"),
+    ("gemini-flash-latest", "Gemini Flash Latest — Always tracks the newest Flash model"),
+    ("gemini-pro-latest", "Gemini Pro Latest — Always tracks the newest Pro model"),
     ("gemini-2.0-flash", "Gemini 2.0 Flash — Previous generation fast model"),
 ]
 
