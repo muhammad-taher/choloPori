@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStatusBar,
     QToolButton,
@@ -64,7 +65,12 @@ from cholopori.ui.explanation_dialog import EasyBanglaDialog
 from cholopori.ui.history_dialog import HistoryAndSessionsDialog, HistoryBoxPopup
 from cholopori.ui.rotatable_workspace import RotatableWorkspace
 from cholopori.ui.settings_dialog import SettingsDialog
-from cholopori.ui.widgets import LoadingBanner, SearchBarWidget
+from cholopori.ui.widgets import (
+    FlowLayout,
+    LoadingBanner,
+    SearchBarWidget,
+    clamp_window_to_screen,
+)
 from cholopori.ui.word_details_panel import WordDetailsPanel
 from cholopori.voice_service import (
     VoiceRecognitionService,
@@ -349,11 +355,18 @@ class MainWindow(QMainWindow):
         self._auto_translate_timer.timeout.connect(self._on_auto_translate_timeout)
 
         self.setWindowTitle("CholoPori — English Reading & Bangla Companion")
-        self.resize(self.settings.window_width, self.settings.window_height)
+        clamp_window_to_screen(
+            self,
+            self.settings.window_width,
+            self.settings.window_height,
+            min_w=640,
+            min_h=480,
+        )
 
         self._build_ui()
         self._setup_shortcuts()
         self._apply_all_styles()
+        self._update_responsive_layout()
         if self.settings.rotation_angle in (-90, 90):
             self.set_rotation_angle(self.settings.rotation_angle)
         self._restore_last_workspace()
@@ -370,31 +383,34 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # Clean editorial header / toolbar
+        # Responsive wrapping editorial header / toolbar
         header = QFrame()
         header.setObjectName("HeaderBanner")
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(16, 10, 16, 10)
-        header_layout.setSpacing(10)
+        header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        header_layout = FlowLayout(header, margin=10, h_spacing=7, v_spacing=6)
+        self.header_frame = header
+        self.header_layout = header_layout
 
-        brand_box = QVBoxLayout()
+        self.brand_widget = QWidget()
+        self.brand_widget.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        brand_box = QVBoxLayout(self.brand_widget)
+        brand_box.setContentsMargins(2, 0, 8, 0)
         brand_box.setSpacing(0)
         title_lbl = QLabel("CholoPori")
         title_lbl.setObjectName("BrandTitle")
-        subtitle_lbl = QLabel("English Reading & Bangla Companion")
-        subtitle_lbl.setObjectName("BrandSubtitle")
+        self.brand_subtitle_lbl = QLabel("English Reading & Bangla Companion")
+        self.brand_subtitle_lbl.setObjectName("BrandSubtitle")
         brand_box.addWidget(title_lbl)
-        brand_box.addWidget(subtitle_lbl)
-        header_layout.addLayout(brand_box)
+        brand_box.addWidget(self.brand_subtitle_lbl)
+        header_layout.addWidget(self.brand_widget)
 
-        header_layout.addSpacing(12)
+        fixed_btn_policy = QSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
         # Primary Reading & Translation Controls
         self.translate_btn = QPushButton("Translate")
         self.translate_btn.setObjectName("PrimaryButton")
         self.translate_btn.setToolTip("Translate English text to Bangla with word alignment (Ctrl/Cmd+Enter)")
         self.translate_btn.clicked.connect(self.translate_current_text)
-        header_layout.addWidget(self.translate_btn)
 
         self.read_mode_btn = QPushButton("Read Mode")
         self.read_mode_btn.setObjectName("ReadModeButton")
@@ -404,7 +420,6 @@ class MainWindow(QMainWindow):
             "Toggle instant sentence highlighting & word details on hover (Ctrl/Cmd+R)"
         )
         self.read_mode_btn.toggled.connect(self._on_read_mode_toggled)
-        header_layout.addWidget(self.read_mode_btn)
 
         self.voice_mode_btn = QPushButton("Voice Mode")
         self.voice_mode_btn.setObjectName("VoiceModeButton")
@@ -413,7 +428,6 @@ class MainWindow(QMainWindow):
             "Continuously listen and highlight spoken English words visible on screen (Ctrl/Cmd+Shift+V)"
         )
         self.voice_mode_btn.toggled.connect(self._on_voice_mode_toggled)
-        header_layout.addWidget(self.voice_mode_btn)
 
         self.details_toggle_btn = QPushButton("Word Details")
         self.details_toggle_btn.setCheckable(True)
@@ -422,12 +436,10 @@ class MainWindow(QMainWindow):
             "Show or hide the compact Word Details panel (Google Translate meaning & grammatical identity)"
         )
         self.details_toggle_btn.toggled.connect(self._on_details_panel_toggled)
-        header_layout.addWidget(self.details_toggle_btn)
 
         self.history_btn = QPushButton("History")
         self.history_btn.setToolTip("View and load the past 20 translation results (Ctrl/Cmd+H)")
         self.history_btn.clicked.connect(self.toggle_history_box)
-        header_layout.addWidget(self.history_btn)
 
         self.history_box_popup = HistoryBoxPopup(self.db, parent=self)
         self.history_box_popup.entrySelected.connect(self._restore_from_saved_json)
@@ -436,20 +448,23 @@ class MainWindow(QMainWindow):
         self.clear_btn = QPushButton("Clear")
         self.clear_btn.setToolTip("Clear both English and Bangla reading panels")
         self.clear_btn.clicked.connect(self.clear_both_sections)
-        header_layout.addWidget(self.clear_btn)
 
-        header_layout.addStretch()
-
-        # Quick Theme Switcher
+        # Quick Theme Switcher (kept together in one container so label never separates)
+        theme_group = QWidget()
+        theme_group.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        theme_group_lay = QHBoxLayout(theme_group)
+        theme_group_lay.setContentsMargins(2, 0, 2, 0)
+        theme_group_lay.setSpacing(5)
         theme_lbl = QLabel("Theme:")
         theme_lbl.setObjectName("BrandSubtitle")
         self.theme_quick_combo = QComboBox()
+        self.theme_quick_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         for tname in THEME_PRESETS:
             self.theme_quick_combo.addItem(tname)
         self.theme_quick_combo.setCurrentText(self.settings.theme_name)
         self.theme_quick_combo.currentTextChanged.connect(self._on_quick_theme_changed)
-        header_layout.addWidget(theme_lbl)
-        header_layout.addWidget(self.theme_quick_combo)
+        theme_group_lay.addWidget(theme_lbl)
+        theme_group_lay.addWidget(self.theme_quick_combo)
 
         # File & Sessions dropdown button
         self.file_menu_btn = QToolButton()
@@ -473,18 +488,15 @@ class MainWindow(QMainWindow):
         act_clear = file_menu.addAction("Clear Both Sections")
         act_clear.triggered.connect(self.clear_both_sections)
         self.file_menu_btn.setMenu(file_menu)
-        header_layout.addWidget(self.file_menu_btn)
 
         self.find_btn = QPushButton("Find")
         self.find_btn.setToolTip("Search in English or Bangla text (Ctrl/Cmd+F)")
         self.find_btn.clicked.connect(self._toggle_search_bar)
-        header_layout.addWidget(self.find_btn)
 
         self.fullscreen_btn = QPushButton("Full Screen")
         self.fullscreen_btn.setCheckable(True)
         self.fullscreen_btn.setToolTip("Toggle distraction-free full-screen reading (F11)")
         self.fullscreen_btn.clicked.connect(self.toggle_fullscreen)
-        header_layout.addWidget(self.fullscreen_btn)
 
         self.rotate_left_btn = QPushButton("Rotate Left 90°")
         self.rotate_left_btn.setCheckable(True)
@@ -492,7 +504,6 @@ class MainWindow(QMainWindow):
             "Rotate reading area 90° left (counter-clockwise) for lying on your left side (Ctrl/Cmd+Shift+L)"
         )
         self.rotate_left_btn.clicked.connect(self._on_rotate_left_clicked)
-        header_layout.addWidget(self.rotate_left_btn)
 
         self.rotate_right_btn = QPushButton("Rotate Right 90°")
         self.rotate_right_btn.setCheckable(True)
@@ -500,12 +511,44 @@ class MainWindow(QMainWindow):
             "Rotate reading area 90° right (clockwise) for lying on your right side (Ctrl/Cmd+Shift+R)"
         )
         self.rotate_right_btn.clicked.connect(self._on_rotate_right_clicked)
-        header_layout.addWidget(self.rotate_right_btn)
 
         self.settings_btn = QPushButton("Settings")
         self.settings_btn.setToolTip("Customize fonts, themes, backgrounds, and AI models / tokens")
         self.settings_btn.clicked.connect(lambda: self.open_settings_dialog(0))
-        header_layout.addWidget(self.settings_btn)
+
+        self._header_buttons = [
+            self.translate_btn,
+            self.read_mode_btn,
+            self.voice_mode_btn,
+            self.details_toggle_btn,
+            self.history_btn,
+            self.clear_btn,
+            self.file_menu_btn,
+            self.find_btn,
+            self.fullscreen_btn,
+            self.rotate_left_btn,
+            self.rotate_right_btn,
+            self.settings_btn,
+        ]
+        for btn in self._header_buttons:
+            btn.setSizePolicy(fixed_btn_policy)
+
+        for widget in (
+            self.translate_btn,
+            self.read_mode_btn,
+            self.voice_mode_btn,
+            self.details_toggle_btn,
+            self.history_btn,
+            self.clear_btn,
+            theme_group,
+            self.file_menu_btn,
+            self.find_btn,
+            self.fullscreen_btn,
+            self.rotate_left_btn,
+            self.rotate_right_btn,
+            self.settings_btn,
+        ):
+            header_layout.addWidget(widget)
 
         main_layout.addWidget(header)
 
@@ -533,6 +576,7 @@ class MainWindow(QMainWindow):
         # Left Panel: English
         en_card = QFrame()
         en_card.setObjectName("PanelContainer")
+        en_card.setMinimumWidth(200)
         en_card_lay = QVBoxLayout(en_card)
         en_card_lay.setContentsMargins(0, 0, 0, 0)
         en_card_lay.setSpacing(0)
@@ -540,21 +584,27 @@ class MainWindow(QMainWindow):
         en_top = QFrame()
         en_top.setObjectName("PanelTopBar")
         en_top_lay = QHBoxLayout(en_top)
-        en_top_lay.setContentsMargins(14, 7, 10, 7)
+        en_top_lay.setContentsMargins(12, 6, 10, 6)
+        en_top_lay.setSpacing(6)
         en_lbl = QLabel("ENGLISH TEXT")
         en_lbl.setObjectName("PanelHeaderLabel")
         self.en_stats_lbl = QLabel("0 words")
         self.en_stats_lbl.setObjectName("BrandSubtitle")
+        self.en_stats_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.en_stats_lbl.setMinimumWidth(0)
+        self.en_stats_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.ocr_image_btn = QPushButton("Upload Image")
+        self.ocr_image_btn.setObjectName("CompactButton")
+        self.ocr_image_btn.setSizePolicy(fixed_btn_policy)
         self.ocr_image_btn.setToolTip("Upload image(s) to extract English text via OCR (Ctrl/Cmd+I)")
         self.ocr_image_btn.clicked.connect(self.upload_image_for_ocr)
         copy_en_btn = QPushButton("Copy")
+        copy_en_btn.setObjectName("CompactButton")
+        copy_en_btn.setSizePolicy(fixed_btn_policy)
         copy_en_btn.setToolTip("Copy English text")
         copy_en_btn.clicked.connect(self._copy_english)
         en_top_lay.addWidget(en_lbl)
-        en_top_lay.addStretch()
-        en_top_lay.addWidget(self.en_stats_lbl)
-        en_top_lay.addSpacing(8)
+        en_top_lay.addWidget(self.en_stats_lbl, 1)
         en_top_lay.addWidget(self.ocr_image_btn)
         en_top_lay.addWidget(copy_en_btn)
 
@@ -570,6 +620,7 @@ class MainWindow(QMainWindow):
         # Right Panel: Bangla
         bn_card = QFrame()
         bn_card.setObjectName("PanelContainer")
+        bn_card.setMinimumWidth(200)
         bn_card_lay = QVBoxLayout(bn_card)
         bn_card_lay.setContentsMargins(0, 0, 0, 0)
         bn_card_lay.setSpacing(0)
@@ -577,18 +628,22 @@ class MainWindow(QMainWindow):
         bn_top = QFrame()
         bn_top.setObjectName("PanelTopBar")
         bn_top_lay = QHBoxLayout(bn_top)
-        bn_top_lay.setContentsMargins(14, 7, 10, 7)
+        bn_top_lay.setContentsMargins(12, 6, 10, 6)
+        bn_top_lay.setSpacing(6)
         bn_lbl = QLabel("BANGLA TRANSLATION")
         bn_lbl.setObjectName("PanelHeaderLabel")
         self.alignment_badge = QLabel("Not translated")
         self.alignment_badge.setObjectName("BrandSubtitle")
+        self.alignment_badge.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.alignment_badge.setMinimumWidth(0)
+        self.alignment_badge.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         copy_bn_btn = QPushButton("Copy")
+        copy_bn_btn.setObjectName("CompactButton")
+        copy_bn_btn.setSizePolicy(fixed_btn_policy)
         copy_bn_btn.setToolTip("Copy Bangla translation")
         copy_bn_btn.clicked.connect(self._copy_bangla)
         bn_top_lay.addWidget(bn_lbl)
-        bn_top_lay.addStretch()
-        bn_top_lay.addWidget(self.alignment_badge)
-        bn_top_lay.addSpacing(8)
+        bn_top_lay.addWidget(self.alignment_badge, 1)
         bn_top_lay.addWidget(copy_bn_btn)
 
         self.bangla_viewer = BanglaTranslationViewer()
@@ -600,6 +655,7 @@ class MainWindow(QMainWindow):
         # 3rd Customizable Panel: Compact Word Details card tucked below the Bangla panel
         self.details_card = QFrame()
         self.details_card.setObjectName("PanelContainer")
+        self.details_card.setMinimumHeight(70)
         details_card_lay = QVBoxLayout(self.details_card)
         details_card_lay.setContentsMargins(0, 0, 0, 0)
         details_card_lay.setSpacing(0)
@@ -608,17 +664,21 @@ class MainWindow(QMainWindow):
         details_top.setObjectName("PanelTopBar")
         details_top_lay = QHBoxLayout(details_top)
         details_top_lay.setContentsMargins(12, 4, 8, 4)
+        details_top_lay.setSpacing(6)
         details_lbl = QLabel("WORD DETAILS")
         details_lbl.setObjectName("PanelHeaderLabel")
         self.details_status_lbl = QLabel("Hover a word in Read Mode")
         self.details_status_lbl.setObjectName("BrandSubtitle")
+        self.details_status_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.details_status_lbl.setMinimumWidth(0)
+        self.details_status_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         customize_details_btn = QPushButton("Style")
+        customize_details_btn.setObjectName("CompactButton")
+        customize_details_btn.setSizePolicy(fixed_btn_policy)
         customize_details_btn.setToolTip("Customize fonts, colors, background, and layout of Word Details")
         customize_details_btn.clicked.connect(lambda: self.open_settings_dialog(3))
         details_top_lay.addWidget(details_lbl)
-        details_top_lay.addStretch()
-        details_top_lay.addWidget(self.details_status_lbl)
-        details_top_lay.addSpacing(6)
+        details_top_lay.addWidget(self.details_status_lbl, 1)
         details_top_lay.addWidget(customize_details_btn)
 
         self.word_details_panel = WordDetailsPanel()
@@ -657,7 +717,16 @@ class MainWindow(QMainWindow):
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.read_hover_status = QLabel("")
+        self.read_hover_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.read_hover_status.setMinimumWidth(60)
+
         self.provider_quick_combo = QComboBox()
+        self.provider_quick_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.provider_quick_combo.setMinimumContentsLength(10)
+        self.provider_quick_combo.setMinimumWidth(120)
+        self.provider_quick_combo.setMaximumWidth(190)
         self.provider_quick_combo.addItem("Cloudflare AI", "cloudflare")
         self.provider_quick_combo.addItem("Google Translate (Instant)", "google_translate")
         self.provider_quick_combo.addItem("Local Ollama (Offline)", "ollama")
@@ -668,7 +737,12 @@ class MainWindow(QMainWindow):
         self.provider_quick_combo.currentIndexChanged.connect(self._on_quick_provider_changed)
 
         self.model_quick_combo = QComboBox()
-        self.model_quick_combo.setMinimumWidth(250)
+        self.model_quick_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.model_quick_combo.setMinimumContentsLength(12)
+        self.model_quick_combo.setMinimumWidth(140)
+        self.model_quick_combo.setMaximumWidth(280)
         self.model_quick_combo.setToolTip("Switch active AI model (configure provider/tokens in Settings)")
         self.model_quick_combo.currentIndexChanged.connect(self._on_quick_model_changed)
 
@@ -720,6 +794,7 @@ class MainWindow(QMainWindow):
         self.theme_quick_combo.blockSignals(True)
         self.theme_quick_combo.setCurrentText(preset.name)
         self.theme_quick_combo.blockSignals(False)
+        self.header_frame.updateGeometry()
 
     def _sync_quick_model_combo(self) -> None:
         provider = self.settings.ai_provider
@@ -1737,6 +1812,16 @@ class MainWindow(QMainWindow):
                 self._restore_from_saved_json(src, bn, doc_json)
         except (json.JSONDecodeError, TypeError):
             pass
+
+    def _update_responsive_layout(self) -> None:
+        w = max(self.width(), self.minimumWidth())
+        self.brand_subtitle_lbl.setVisible(w >= 1100)
+        self.model_quick_combo.setMaximumWidth(max(140, min(280, w // 3)))
+        self.header_frame.updateGeometry()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._update_responsive_layout()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.settings.window_width = self.width()

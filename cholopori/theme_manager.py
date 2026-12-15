@@ -438,16 +438,22 @@ def build_app_stylesheet(preset: ThemePreset) -> str:
         color: {preset.chrome_text};
         border: 1px solid {preset.chrome_border};
         border-radius: 7px;
-        padding: 6px 12px;
+        padding: 5px 11px;
+        min-height: 20px;
         font-weight: 500;
     }}
     QToolButton[popupMode="1"] {{
-        padding-right: 22px;
+        padding: 5px 24px 5px 11px;
     }}
     QToolButton::menu-indicator {{
         subcontrol-origin: padding;
         subcontrol-position: right center;
         right: 6px;
+    }}
+    QPushButton#CompactButton {{
+        padding: 4px 10px;
+        font-size: 12px;
+        min-height: 18px;
     }}
     QPushButton:hover, QToolButton:hover {{
         border-color: {preset.accent_color};
@@ -465,7 +471,8 @@ def build_app_stylesheet(preset: ThemePreset) -> str:
         color: {preset.accent_text};
         border: 1px solid {preset.accent_color};
         font-weight: 600;
-        padding: 7px 16px;
+        padding: 5px 14px;
+        min-height: 20px;
     }}
     QPushButton#PrimaryButton:hover {{
         background-color: {preset.accent_hover};
@@ -483,7 +490,8 @@ def build_app_stylesheet(preset: ThemePreset) -> str:
         color: {preset.chrome_text};
         border: 1px solid {preset.chrome_border};
         font-weight: 600;
-        padding: 7px 14px;
+        padding: 5px 12px;
+        min-height: 20px;
     }}
     QPushButton#VoiceModeButton:checked {{
         background-color: #DC2626;
@@ -596,6 +604,9 @@ def build_app_stylesheet(preset: ThemePreset) -> str:
         color: {preset.chrome_muted_text};
         border-top: 1px solid {preset.chrome_border};
         padding: 3px 10px;
+    }}
+    QStatusBar::item {{
+        border: none;
     }}
 
     QGroupBox {{

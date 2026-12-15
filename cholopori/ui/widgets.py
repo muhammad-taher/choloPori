@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QGuiApplication,
     QPainter,
     QPixmap,
     QResizeEvent,
@@ -21,6 +22,8 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QLineEdit,
     QProgressBar,
     QPushButton,
@@ -288,7 +291,7 @@ class ColorPickerButton(QPushButton):
         self.setText(self._color.upper())
         self.setStyleSheet(
             f"QPushButton {{ background-color: {self._color}; color: {fg}; "
-            "border: 1px solid #94A3B8; border-radius: 6px; padding: 5px 10px; font-weight: 600; }}"
+            "border: 1px solid #94A3B8; border-radius: 6px; padding: 5px 10px; font-weight: 600; }"
         )
 
     def _pick_color(self) -> None:
@@ -414,3 +417,133 @@ class LoadingBanner(QFrame):
 
     def stop(self) -> None:
         self.hide()
+
+
+class FlowLayout(QLayout):
+    """Responsive wrapping layout that reflows toolbar controls onto new rows as width shrinks."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        margin: int = -1,
+        h_spacing: int = 8,
+        v_spacing: int = 6,
+    ) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h_space = h_spacing
+        self._v_space = v_spacing
+        if margin >= 0:
+            self.setContentsMargins(margin, margin, margin, margin)
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, max(1, width), 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize(0, 0)
+        for item in self._items:
+            widget = item.widget()
+            if widget is not None and widget.isHidden():
+                continue
+            size = size.expandedTo(item.minimumSize())
+        left, top, right, bottom = self.getContentsMargins()
+        size += QSize(max(0, left) + max(0, right), max(0, top) + max(0, bottom))
+        return size
+
+    def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
+        left, top, right, bottom = self.getContentsMargins()
+        effective = rect.adjusted(left, top, -right, -bottom)
+        max_right = effective.right()
+
+        rows: list[list[tuple[QLayoutItem, QSize]]] = []
+        current_row: list[tuple[QLayoutItem, QSize]] = []
+        x = effective.x()
+
+        for item in self._items:
+            widget = item.widget()
+            if widget is not None and widget.isHidden():
+                continue
+            hint = item.sizeHint()
+            next_x = x + hint.width()
+            if current_row and (next_x - 1) > max_right:
+                rows.append(current_row)
+                current_row = [(item, hint)]
+                x = effective.x() + hint.width() + self._h_space
+            else:
+                current_row.append((item, hint))
+                x = next_x + self._h_space
+
+        if current_row:
+            rows.append(current_row)
+
+        y = effective.y()
+        for idx, row in enumerate(rows):
+            row_height = max(hint.height() for _, hint in row)
+            if not test_only:
+                rx = effective.x()
+                for item, hint in row:
+                    iy = y + max(0, (row_height - hint.height()) // 2)
+                    item.setGeometry(QRect(QPoint(rx, iy), hint))
+                    rx += hint.width() + self._h_space
+            y += row_height
+            if idx + 1 < len(rows):
+                y += self._v_space
+
+        return y - rect.y() + bottom
+
+
+def clamp_window_to_screen(
+    widget: QWidget,
+    target_w: int,
+    target_h: int,
+    *,
+    min_w: int,
+    min_h: int,
+) -> None:
+    """Size `widget` comfortably within the primary screen's available geometry."""
+    screen = widget.screen() or QGuiApplication.primaryScreen()
+    if screen is None:
+        widget.setMinimumSize(min_w, min_h)
+        widget.resize(max(min_w, target_w), max(min_h, target_h))
+        return
+
+    avail = screen.availableGeometry()
+    avail_w = max(400, avail.width())
+    avail_h = max(300, avail.height())
+
+    eff_min_w = min(min_w, max(360, avail_w - 24))
+    eff_min_h = min(min_h, max(280, avail_h - 24))
+    widget.setMinimumSize(eff_min_w, eff_min_h)
+
+    init_w = max(eff_min_w, min(target_w, int(avail_w * 0.94)))
+    init_h = max(eff_min_h, min(target_h, int(avail_h * 0.92)))
+    widget.resize(init_w, init_h)

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -50,7 +51,7 @@ from cholopori.theme_manager import (
     apply_theme_preset,
     import_custom_font,
 )
-from cholopori.ui.widgets import ColorPickerButton
+from cholopori.ui.widgets import ColorPickerButton, clamp_window_to_screen
 
 _WEIGHT_OPTIONS = [
     ("Light (300)", 300),
@@ -399,8 +400,7 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("CholoPori Settings")
-        self.setMinimumSize(800, 650)
-        self.resize(860, 710)
+        clamp_window_to_screen(self, 860, 680, min_w=560, min_h=440)
 
         self._settings = deepcopy(settings)
         self._db = db
@@ -429,6 +429,8 @@ class SettingsDialog(QDialog):
         root.setSpacing(12)
 
         self.tabs = QTabWidget()
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
         self.tabs.addTab(self._build_general_tab(), "Themes & Reading")
         self.en_panel_tab = PanelCustomizationWidget("English Panel", self._settings.english_panel, db)
         self.bn_panel_tab = PanelCustomizationWidget("Bangla Panel", self._settings.bangla_panel, db)
@@ -524,7 +526,12 @@ class SettingsDialog(QDialog):
             sc_form.addRow(f"{action}:", lbl)
         layout.addWidget(shortcuts_group)
         layout.addStretch()
-        return tab
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(tab)
+        return scroll
 
     def _build_api_tab(self) -> QWidget:
         tab = QWidget()
@@ -561,6 +568,10 @@ class SettingsDialog(QDialog):
         self.model_combo = QComboBox()
         self.model_combo.setEditable(True)
         self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.model_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.model_combo.setMinimumContentsLength(16)
         self.fetch_models_btn = QPushButton("Fetch Live Models")
         self.fetch_models_btn.setToolTip(
             "Fetch hosted Cloudflare models or locally installed Ollama models"
@@ -628,6 +639,7 @@ class SettingsDialog(QDialog):
         self.keys_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.keys_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.keys_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.keys_table.setMinimumHeight(140)
         keys_lay.addWidget(self.keys_table)
 
         btn_row = QHBoxLayout()
@@ -653,7 +665,12 @@ class SettingsDialog(QDialog):
 
         layout.addWidget(keys_group, 1)
         self._sync_provider_ui()
-        return tab
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(tab)
+        return scroll
 
     def _current_provider_id(self) -> str:
         return str(self.provider_combo.currentData() or "cloudflare")
