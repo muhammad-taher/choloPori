@@ -74,6 +74,21 @@ def patch_gradle(app_dir: Path) -> None:
             "minSdkVersion 21",
             updated,
         )
+        updated = re.sub(
+            r"compileSdk\s*=\s*flutter\.compileSdkVersion",
+            "compileSdk = 35",
+            updated,
+        )
+        updated = re.sub(
+            r"compileSdk\s+flutter\.compileSdkVersion",
+            "compileSdk 35",
+            updated,
+        )
+        updated = re.sub(
+            r"compileSdkVersion\s+flutter\.compileSdkVersion",
+            "compileSdkVersion 35",
+            updated,
+        )
         p.write_text(updated, encoding="utf-8")
 
 
@@ -84,7 +99,7 @@ def main() -> None:
         raise FileNotFoundError(f"Missing {manifest}; run 'flutter create --platforms=android .' first.")
     patch_manifest(manifest)
     patch_gradle(root)
-    print("Configured AndroidManifest.xml and Gradle minSdk=21 successfully.")
+    print("Configured AndroidManifest.xml and Gradle minSdk=21, compileSdk=35 successfully.")
 
 
 if __name__ == "__main__":

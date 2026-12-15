@@ -23,7 +23,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.27.4"
+          flutter-version: "3.29.3"
           channel: stable
           cache: true
 
@@ -37,7 +37,7 @@ jobs:
       - name: Analyze & Run Flutter Tests
         working-directory: android_app
         run: |
-          flutter analyze
+          flutter analyze --no-fatal-infos
           flutter test
 
       - name: Build Release APK

@@ -398,7 +398,7 @@ class _HomeScreenState extends State<HomeScreen> {
               'Voice listening — say any visible English word out loud.';
         });
       },
-      onWords: (words, _transcript) {
+      onWords: (words, _) {
         if (!mounted || !_voiceActive || words.isEmpty) return;
         final text = _englishCtrl.text;
         final anchor = _enHighlightStart;

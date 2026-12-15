@@ -204,8 +204,11 @@ Color parseHexColor(String hex, {Color fallback = const Color(0xFF111827)}) {
 }
 
 String colorToHex(Color color) {
-  final argb = color.toARGB32();
-  return '#${(argb & 0xFFFFFF).toRadixString(16).padLeft(6, '0').toUpperCase()}';
+  final r = (color.r * 255).round().clamp(0, 255);
+  final g = (color.g * 255).round().clamp(0, 255);
+  final b = (color.b * 255).round().clamp(0, 255);
+  final rgb = (r << 16) | (g << 8) | b;
+  return '#${rgb.toRadixString(16).padLeft(6, '0').toUpperCase()}';
 }
 
 FontWeight mapFontWeight(int weight) {
