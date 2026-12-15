@@ -1,0 +1,91 @@
+"""Configure generated Android Gradle & Manifest files for CholoPori."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+ANDROID_NS = "http://schemas.android.com/apk/res/android"
+ET.register_namespace("android", ANDROID_NS)
+
+PERMISSIONS = [
+    ("android.permission.INTERNET", None),
+    ("android.permission.RECORD_AUDIO", None),
+    ("android.permission.CAMERA", None),
+    ("android.permission.READ_MEDIA_IMAGES", None),
+    ("android.permission.READ_EXTERNAL_STORAGE", "32"),
+]
+
+
+def patch_manifest(manifest_path: Path) -> None:
+    tree = ET.parse(manifest_path)
+    root = tree.getroot()
+
+    existing_perms = {
+        el.attrib.get(f"{{{ANDROID_NS}}}name")
+        for el in root.findall("uses-permission")
+    }
+    for perm_name, max_sdk in PERMISSIONS:
+        if perm_name not in existing_perms:
+            el = ET.Element("uses-permission")
+            el.set(f"{{{ANDROID_NS}}}name", perm_name)
+            if max_sdk is not None:
+                el.set(f"{{{ANDROID_NS}}}maxSdkVersion", max_sdk)
+            root.insert(0, el)
+
+    app_el = root.find("application")
+    if app_el is not None:
+        app_el.set(f"{{{ANDROID_NS}}}label", "CholoPori")
+        app_el.set(f"{{{ANDROID_NS}}}usesCleartextTraffic", "true")
+
+    # Android 11+ requires <queries> intent for SpeechRecognizer service discovery
+    queries = root.find("queries")
+    if queries is None:
+        queries = ET.SubElement(root, "queries")
+
+    has_speech_intent = False
+    for intent in queries.findall("intent"):
+        for act in intent.findall("action"):
+            if act.attrib.get(f"{{{ANDROID_NS}}}name") == "android.speech.RecognitionService":
+                has_speech_intent = True
+    if not has_speech_intent:
+        intent = ET.SubElement(queries, "intent")
+        act = ET.SubElement(intent, "action")
+        act.set(f"{{{ANDROID_NS}}}name", "android.speech.RecognitionService")
+
+    ET.indent(tree, space="    ")
+    tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+
+
+def patch_gradle(app_dir: Path) -> None:
+    for rel in ("android/app/build.gradle.kts", "android/app/build.gradle"):
+        p = app_dir / rel
+        if not p.is_file():
+            continue
+        text = p.read_text(encoding="utf-8")
+        updated = re.sub(
+            r"minSdk\s*=?\s*flutter\.minSdkVersion",
+            "minSdk = 21" if rel.endswith(".kts") else "minSdkVersion 21",
+            text,
+        )
+        updated = re.sub(
+            r"minSdkVersion\s+flutter\.minSdkVersion",
+            "minSdkVersion 21",
+            updated,
+        )
+        p.write_text(updated, encoding="utf-8")
+
+
+def main() -> None:
+    root = Path(__file__).resolve().parent.parent
+    manifest = root / "android" / "app" / "src" / "main" / "AndroidManifest.xml"
+    if not manifest.is_file():
+        raise FileNotFoundError(f"Missing {manifest}; run 'flutter create --platforms=android .' first.")
+    patch_manifest(manifest)
+    patch_gradle(root)
+    print("Configured AndroidManifest.xml and Gradle minSdk=21 successfully.")
+
+
+if __name__ == "__main__":
+    main()

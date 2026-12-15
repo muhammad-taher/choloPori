@@ -1,0 +1,674 @@
+import 'dart:convert';
+import 'package:http/http.dart' as http;
+import '../models/models.dart';
+import 'alignment_engine.dart';
+import 'database_service.dart';
+import 'text_segmentation.dart';
+
+class AiServiceException implements Exception {
+  final String message;
+  const AiServiceException(this.message);
+
+  @override
+  String toString() => message;
+}
+
+class UnifiedAiService {
+  final DatabaseService db;
+  List<ModelOption> cachedLiveGeminiModels = [];
+  List<ModelOption> cachedLiveCloudflareModels = [];
+
+  UnifiedAiService(this.db);
+
+  Future<TranslationDocument> translateAndAlign({
+    required String englishText,
+    required AppSettings settings,
+    void Function(int done, int total)? onProgress,
+  }) async {
+    final sentences = segmentEnglishText(englishText);
+    if (sentences.isEmpty) {
+      throw const AiServiceException('Please enter some English text first.');
+    }
+
+    switch (settings.aiProvider) {
+      case 'gemini':
+        return _translateWithGemini(
+          sourceText: englishText,
+          sentences: sentences,
+          modelName: settings.geminiModel,
+          onProgress: onProgress,
+        );
+      case 'cloudflare':
+        return _translateWithCloudflare(
+          sourceText: englishText,
+          sentences: sentences,
+          accountId: settings.cloudflareAccountId,
+          modelName: settings.cloudflareModel,
+          onProgress: onProgress,
+        );
+      default:
+        return _translateWithGoogleTranslate(
+          sourceText: englishText,
+          sentences: sentences,
+          onProgress: onProgress,
+        );
+    }
+  }
+
+  Future<TranslationDocument> _translateWithGoogleTranslate({
+    required String sourceText,
+    required List<SourceSentence> sentences,
+    void Function(int done, int total)? onProgress,
+  }) async {
+    final results = <SentenceTranslationInput>[];
+    const batchSize = 8;
+    var done = 0;
+
+    for (var i = 0; i < sentences.length; i += batchSize) {
+      final chunk = sentences.sublist(
+        i,
+        i + batchSize > sentences.length ? sentences.length : i + batchSize,
+      );
+      List<String>? batchLines;
+      if (chunk.length > 1) {
+        final joined = chunk
+            .map((s) => s.text.replaceAll('\n', ' ').trim())
+            .join('\n');
+        final translated = await _googleTranslateRaw(joined);
+        final split = translated.split('\n').map((s) => s.trim()).toList();
+        if (split.length == chunk.length && split.every((s) => s.isNotEmpty)) {
+          batchLines = split;
+        }
+      }
+
+      if (batchLines != null) {
+        for (var k = 0; k < chunk.length; k++) {
+          results.add(
+            SentenceTranslationInput(
+              id: chunk[k].segmentId,
+              bnText: batchLines[k],
+            ),
+          );
+        }
+      } else {
+        for (final sent in chunk) {
+          final bn = await _googleTranslateRaw(
+            sent.text.replaceAll('\n', ' ').trim(),
+          );
+          results.add(
+            SentenceTranslationInput(id: sent.segmentId, bnText: bn),
+          );
+        }
+      }
+      done += chunk.length;
+      onProgress?.call(done, sentences.length);
+    }
+
+    return buildAlignedDocument(
+      sourceText: sourceText,
+      sourceSentences: sentences,
+      translatedSentences: results,
+      modelUsed: 'Google Translate (Instant)',
+    );
+  }
+
+  Future<String> _googleTranslateRaw(String text) async {
+    final uri = Uri.https('translate.googleapis.com', '/translate_a/single', {
+      'client': 'gtx',
+      'sl': 'en',
+      'tl': 'bn',
+      'dt': 't',
+      'q': text,
+    });
+    final resp = await http.get(uri).timeout(const Duration(seconds: 12));
+    if (resp.statusCode == 429) {
+      throw const AiServiceException(
+        'Google Translate rate limit reached temporarily. Try again in a moment or switch to Gemini/Cloudflare in Settings.',
+      );
+    }
+    if (resp.statusCode != 200) {
+      throw AiServiceException(
+        'Google Translate failed (HTTP ${resp.statusCode}).',
+      );
+    }
+    final data = jsonDecode(resp.body);
+    if (data is! List || data.isEmpty || data[0] is! List) {
+      throw const AiServiceException(
+        'Unexpected response from Google Translate.',
+      );
+    }
+    final joined = (data[0] as List)
+        .whereType<List>()
+        .map((s) => s.isNotEmpty ? (s[0]?.toString() ?? '') : '')
+        .join()
+        .trim();
+    if (joined.isEmpty) {
+      throw const AiServiceException('Google Translate returned empty output.');
+    }
+    return joined;
+  }
+
+  Future<TranslationDocument> _translateWithGemini({
+    required String sourceText,
+    required List<SourceSentence> sentences,
+    required String modelName,
+    void Function(int done, int total)? onProgress,
+  }) async {
+    final apiKey = await db.getActiveSecret('gemini');
+    if (apiKey == null || apiKey.trim().isEmpty) {
+      throw const AiServiceException(
+        'Please add a Gemini API key in Settings -> AI & Keys first.',
+      );
+    }
+
+    final results = <SentenceTranslationInput>[];
+    const batchSize = 8;
+    var done = 0;
+
+    for (var i = 0; i < sentences.length; i += batchSize) {
+      final chunk = sentences.sublist(
+        i,
+        i + batchSize > sentences.length ? sentences.length : i + batchSize,
+      );
+      final payloadJson = jsonEncode(
+        chunk.map((s) => {'id': s.segmentId, 'text': s.text}).toList(),
+      );
+      final prompt = '''
+Translate each English sentence into natural, standard Bangla (প্রমিত বাংলা) with Bangla dari (।) where appropriate.
+Also provide key phrase alignments (en_phrase -> bn_phrase) inside each sentence.
+Return strict JSON ONLY in this shape:
+{
+  "sentences": [
+    {
+      "id": 1,
+      "bn_text": "বাংলা অনুবাদ।",
+      "alignments": [{"en_phrase": "English phrase", "bn_phrase": "বাংলা অংশ"}]
+    }
+  ]
+}
+Input sentences:
+$payloadJson
+''';
+
+      final uri = Uri.https(
+        'generativelanguage.googleapis.com',
+        '/v1beta/models/$modelName:generateContent',
+        {'key': apiKey},
+      );
+      final resp = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'contents': [
+                {
+                  'parts': [
+                    {'text': prompt}
+                  ]
+                }
+              ],
+              'generationConfig': {
+                'temperature': 0.2,
+                'responseMimeType': 'application/json',
+              },
+            }),
+          )
+          .timeout(const Duration(seconds: 45));
+
+      if (resp.statusCode != 200) {
+        final safeMsg = _extractHttpError(resp.body, resp.statusCode);
+        throw AiServiceException('Gemini error: $safeMsg');
+      }
+
+      final parsed = _parseGeminiTranslation(resp.body, chunk);
+      results.addAll(parsed);
+      done += chunk.length;
+      onProgress?.call(done, sentences.length);
+    }
+
+    return buildAlignedDocument(
+      sourceText: sourceText,
+      sourceSentences: sentences,
+      translatedSentences: results,
+      modelUsed: 'Gemini ($modelName)',
+    );
+  }
+
+  Future<TranslationDocument> _translateWithCloudflare({
+    required String sourceText,
+    required List<SourceSentence> sentences,
+    required String accountId,
+    required String modelName,
+    void Function(int done, int total)? onProgress,
+  }) async {
+    final token = await db.getActiveSecret('cloudflare');
+    if (token == null || token.trim().isEmpty || accountId.trim().isEmpty) {
+      throw const AiServiceException(
+        'Please configure your Cloudflare Account ID & API Token in Settings -> AI & Keys.',
+      );
+    }
+
+    final results = <SentenceTranslationInput>[];
+    const batchSize = 6;
+    var done = 0;
+
+    for (var i = 0; i < sentences.length; i += batchSize) {
+      final chunk = sentences.sublist(
+        i,
+        i + batchSize > sentences.length ? sentences.length : i + batchSize,
+      );
+
+      if (modelName.contains('m2m100')) {
+        for (final sent in chunk) {
+          final uri = Uri.https(
+            'api.cloudflare.com',
+            '/client/v4/accounts/${accountId.trim()}/ai/run/$modelName',
+          );
+          final resp = await http
+              .post(
+                uri,
+                headers: {
+                  'Authorization': 'Bearer $token',
+                  'Content-Type': 'application/json',
+                },
+                body: jsonEncode({
+                  'text': sent.text,
+                  'source_lang': 'english',
+                  'target_lang': 'bengali',
+                }),
+              )
+              .timeout(const Duration(seconds: 30));
+          if (resp.statusCode != 200) {
+            throw AiServiceException(
+              'Cloudflare error: ${_extractHttpError(resp.body, resp.statusCode)}',
+            );
+          }
+          final body = jsonDecode(resp.body);
+          final txt =
+              body['result']?['translated_text']?.toString().trim() ?? '';
+          results.add(
+            SentenceTranslationInput(id: sent.segmentId, bnText: txt),
+          );
+        }
+      } else {
+        final payloadJson = jsonEncode(
+          chunk.map((s) => {'id': s.segmentId, 'text': s.text}).toList(),
+        );
+        final prompt = '''
+Translate each English sentence into natural standard Bangla and return JSON ONLY:
+{"sentences": [{"id": 1, "bn_text": "...", "alignments": [{"en_phrase": "...", "bn_phrase": "..."}]}]}
+Input:
+$payloadJson
+''';
+        final uri = Uri.https(
+          'api.cloudflare.com',
+          '/client/v4/accounts/${accountId.trim()}/ai/run/$modelName',
+        );
+        final resp = await http
+            .post(
+              uri,
+              headers: {
+                'Authorization': 'Bearer $token',
+                'Content-Type': 'application/json',
+              },
+              body: jsonEncode({
+                'messages': [
+                  {
+                    'role': 'system',
+                    'content':
+                        'You are an expert English-to-Bangla translator. Output valid JSON only.',
+                  },
+                  {'role': 'user', 'content': prompt},
+                ],
+                'temperature': 0.2,
+                'max_tokens': 2048,
+              }),
+            )
+            .timeout(const Duration(seconds: 45));
+
+        if (resp.statusCode != 200) {
+          throw AiServiceException(
+            'Cloudflare error: ${_extractHttpError(resp.body, resp.statusCode)}',
+          );
+        }
+        final body = jsonDecode(resp.body);
+        final rawContent = body['result']?['response']?.toString() ?? '';
+        results.addAll(_parseSentenceJson(rawContent, chunk));
+      }
+
+      done += chunk.length;
+      onProgress?.call(done, sentences.length);
+    }
+
+    return buildAlignedDocument(
+      sourceText: sourceText,
+      sourceSentences: sentences,
+      translatedSentences: results,
+      modelUsed: 'Cloudflare ($modelName)',
+    );
+  }
+
+  Future<EasyBanglaExplanation> explainInEasyBangla({
+    required String selectedBangla,
+    required AppSettings settings,
+    String banglaContext = '',
+    String englishContext = '',
+  }) async {
+    final cleanSel = selectedBangla.trim();
+    if (cleanSel.isEmpty) {
+      throw const AiServiceException('Select or tap Bangla text first.');
+    }
+
+    final gemKey = await db.getActiveSecret('gemini');
+    final cfToken = await db.getActiveSecret('cloudflare');
+    final useGemini =
+        settings.aiProvider == 'gemini' && gemKey != null && gemKey.isNotEmpty;
+    final useCloudflare =
+        !useGemini &&
+        cfToken != null &&
+        cfToken.isNotEmpty &&
+        settings.cloudflareAccountId.trim().isNotEmpty;
+
+    final prompt = '''
+তুমি একজন বাংলা ভাষা ও ইংরেজি শেখার সহায়ক শিক্ষক। নিচের নির্বাচিত বাংলা অংশটির খুব সহজ, প্রাঞ্জল ও স্বাভাবিক বাংলায় ব্যাখ্যা দাও।
+JSON ছাড়া অন্য কোনো লেখা দেবে না:
+{
+  "simple_meaning": "খুব সহজ বাংলায় মূল অর্থ",
+  "detailed_explanation": "সহজ ভাষায় ২-৩ বাক্যে বিস্তারিত ব্যাখ্যা",
+  "example": "একটি ছোট সহজ বাংলা উদাহরণ",
+  "difficult_words": [{"word": "কঠিন শব্দ", "meaning": "সহজ অর্থ"}]
+}
+নির্বাচিত অংশ: "$cleanSel"
+বাংলা প্রসঙ্গ: "$banglaContext"
+ইংরেজি প্রসঙ্গ: "$englishContext"
+''';
+
+    if (useGemini) {
+      final uri = Uri.https(
+        'generativelanguage.googleapis.com',
+        '/v1beta/models/${settings.geminiModel}:generateContent',
+        {'key': gemKey},
+      );
+      final resp = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'contents': [
+                {
+                  'parts': [
+                    {'text': prompt}
+                  ]
+                }
+              ],
+              'generationConfig': {
+                'temperature': 0.3,
+                'responseMimeType': 'application/json',
+              },
+            }),
+          )
+          .timeout(const Duration(seconds: 35));
+      if (resp.statusCode == 200) {
+        final json = jsonDecode(resp.body);
+        final rawText = json['candidates']?[0]?['content']?['parts']?[0]
+                    ?['text']
+                ?.toString() ??
+            '';
+        return _parseEasyBanglaJson(
+          rawText,
+          cleanSel,
+          'Gemini (${settings.geminiModel})',
+        );
+      }
+    }
+
+    if (useCloudflare) {
+      final cfModel = settings.cloudflareModel.contains('m2m100')
+          ? '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
+          : settings.cloudflareModel;
+      final uri = Uri.https(
+        'api.cloudflare.com',
+        '/client/v4/accounts/${settings.cloudflareAccountId.trim()}/ai/run/$cfModel',
+      );
+      final resp = await http
+          .post(
+            uri,
+            headers: {
+              'Authorization': 'Bearer $cfToken',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'messages': [
+                {'role': 'system', 'content': 'Output strict JSON only.'},
+                {'role': 'user', 'content': prompt},
+              ],
+              'temperature': 0.3,
+              'max_tokens': 1024,
+            }),
+          )
+          .timeout(const Duration(seconds: 35));
+      if (resp.statusCode == 200) {
+        final json = jsonDecode(resp.body);
+        final rawText = json['result']?['response']?.toString() ?? '';
+        return _parseEasyBanglaJson(rawText, cleanSel, 'Cloudflare ($cfModel)');
+      }
+    }
+
+    // Free instant fallback using English context if no cloud key configured
+    final enMean = englishContext.trim().isNotEmpty
+        ? englishContext.trim()
+        : cleanSel;
+    return EasyBanglaExplanation(
+      selectedText: cleanSel,
+      simpleMeaning: cleanSel,
+      detailedExplanation:
+          'নির্বাচিত অংশটির মূল প্রাসঙ্গিক অর্থ: "$cleanSel"।'
+          '${englishContext.trim().isNotEmpty ? '\n\nসংশ্লিষ্ট ইংরেজি বাক্য: "$enMean"' : ''}\n\n(আরও বিস্তারিত ব্যাখ্যার জন্য Settings → AI & Keys-এ ফ্রি Cloudflare অথবা Gemini কী যোগ করুন।)',
+      example: cleanSel,
+      difficultWords: const [],
+      modelUsed: 'Context Preview (No AI Key)',
+    );
+  }
+
+  Future<List<ModelOption>> fetchAvailableGeminiModels() async {
+    final key = await db.getActiveSecret('gemini');
+    if (key == null || key.trim().isEmpty) {
+      return [];
+    }
+    final uri = Uri.https(
+      'generativelanguage.googleapis.com',
+      '/v1beta/models',
+      {'key': key.trim(), 'pageSize': '100'},
+    );
+    final resp = await http.get(uri).timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) {
+      throw AiServiceException(
+        'Could not load Gemini models (${_extractHttpError(resp.body, resp.statusCode)}).',
+      );
+    }
+    final data = jsonDecode(resp.body);
+    final list = data['models'] as List<dynamic>? ?? const [];
+    const skip = ['embedding', 'imagen', 'veo', 'aqa', 'tts', 'robotics'];
+    final seen = <String>{};
+    final out = <ModelOption>[];
+    for (final item in list.whereType<Map<String, dynamic>>()) {
+      final rawName = item['name']?.toString().trim() ?? '';
+      final id = rawName.startsWith('models/') ? rawName.substring(7) : rawName;
+      if (id.isEmpty || seen.contains(id)) continue;
+      final methods = (item['supportedGenerationMethods'] as List<dynamic>? ??
+              const [])
+          .map((e) => e.toString().toLowerCase())
+          .toList();
+      if (methods.isNotEmpty && !methods.contains('generatecontent')) continue;
+      final low = id.toLowerCase();
+      if (skip.any(low.contains)) continue;
+      seen.add(id);
+      final disp = item['displayName']?.toString().trim() ?? '';
+      out.add(ModelOption(id, disp.isNotEmpty ? disp : id));
+    }
+    if (out.isNotEmpty) {
+      cachedLiveGeminiModels = out;
+    }
+    return out;
+  }
+
+  Future<List<ModelOption>> fetchAvailableCloudflareModels(
+    String accountId,
+  ) async {
+    final token = await db.getActiveSecret('cloudflare');
+    if (token == null || token.trim().isEmpty || accountId.trim().isEmpty) {
+      throw const AiServiceException(
+        'Enter your Cloudflare Account ID & API Token first.',
+      );
+    }
+    final seen = <String>{};
+    final out = <ModelOption>[];
+    for (final task in ['Text Generation', 'Translation']) {
+      final uri = Uri.https(
+        'api.cloudflare.com',
+        '/client/v4/accounts/${accountId.trim()}/ai/models/search',
+        {'task': task, 'hide_experimental': 'true', 'per_page': '100'},
+      );
+      final resp = await http.get(
+        uri,
+        headers: {'Authorization': 'Bearer $token'},
+      ).timeout(const Duration(seconds: 20));
+      if (resp.statusCode != 200) continue;
+      final data = jsonDecode(resp.body);
+      final list = data['result'] as List<dynamic>? ?? const [];
+      for (final m in list.whereType<Map<String, dynamic>>()) {
+        final name = m['name']?.toString().trim() ?? '';
+        if (name.isEmpty || seen.contains(name)) continue;
+        seen.add(name);
+        final desc = (m['description']?.toString() ?? 'Cloudflare model')
+            .replaceAll('\n', ' ')
+            .trim();
+        out.add(
+          ModelOption(name, desc.length > 70 ? '${desc.substring(0, 67)}...' : desc),
+        );
+      }
+    }
+    out.sort((a, b) => a.id.compareTo(b.id));
+    cachedLiveCloudflareModels = out;
+    return out;
+  }
+
+  List<SentenceTranslationInput> _parseGeminiTranslation(
+    String respBody,
+    List<SourceSentence> chunk,
+  ) {
+    final data = jsonDecode(respBody);
+    final rawText = data['candidates']?[0]?['content']?['parts']?[0]?['text']
+            ?.toString() ??
+        '';
+    return _parseSentenceJson(rawText, chunk);
+  }
+
+  List<SentenceTranslationInput> _parseSentenceJson(
+    String rawText,
+    List<SourceSentence> chunk,
+  ) {
+    final jsonStr = _extractJsonObject(rawText);
+    try {
+      final decoded = jsonDecode(jsonStr);
+      final list = decoded['sentences'] as List<dynamic>? ?? const [];
+      final out = <SentenceTranslationInput>[];
+      for (var i = 0; i < list.length; i++) {
+        final item = list[i];
+        if (item is! Map<String, dynamic>) continue;
+        final id = (item['id'] as num?)?.toInt() ??
+            (i < chunk.length ? chunk[i].segmentId : i + 1);
+        final bn = item['bn_text']?.toString().trim() ?? '';
+        final pairs = (item['alignments'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .map(AlignmentPair.fromJson)
+            .where((p) => p.enPhrase.isNotEmpty && p.bnPhrase.isNotEmpty)
+            .toList();
+        if (bn.isNotEmpty) {
+          out.add(
+            SentenceTranslationInput(id: id, bnText: bn, alignments: pairs),
+          );
+        }
+      }
+      if (out.isNotEmpty) return out;
+    } catch (_) {}
+
+    final cleanFallback = rawText.trim();
+    if (chunk.length == 1 && cleanFallback.isNotEmpty) {
+      return [
+        SentenceTranslationInput(
+          id: chunk.first.segmentId,
+          bnText: cleanFallback,
+        ),
+      ];
+    }
+    throw const AiServiceException(
+      'AI response was not structured translation JSON.',
+    );
+  }
+
+  EasyBanglaExplanation _parseEasyBanglaJson(
+    String rawText,
+    String selectedBangla,
+    String modelUsed,
+  ) {
+    final jsonStr = _extractJsonObject(rawText);
+    try {
+      final map = jsonDecode(jsonStr);
+      if (map is Map<String, dynamic>) {
+        final words = (map['difficult_words'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .map(
+              (w) => DifficultWordItem(
+                word: w['word']?.toString().trim() ?? '',
+                meaning: w['meaning']?.toString().trim() ?? '',
+              ),
+            )
+            .where((w) => w.word.isNotEmpty && w.meaning.isNotEmpty)
+            .toList();
+        return EasyBanglaExplanation(
+          selectedText: selectedBangla,
+          simpleMeaning: map['simple_meaning']?.toString().trim() ?? selectedBangla,
+          detailedExplanation:
+              map['detailed_explanation']?.toString().trim() ?? '',
+          example: map['example']?.toString().trim() ?? '',
+          difficultWords: words,
+          modelUsed: modelUsed,
+        );
+      }
+    } catch (_) {}
+    return EasyBanglaExplanation(
+      selectedText: selectedBangla,
+      simpleMeaning: selectedBangla,
+      detailedExplanation: rawText.trim(),
+      example: '',
+      modelUsed: modelUsed,
+    );
+  }
+
+  String _extractJsonObject(String raw) {
+    var trimmed = raw.trim();
+    if (trimmed.startsWith('```')) {
+      trimmed = trimmed
+          .replaceFirst(RegExp(r'^```[a-zA-Z]*\s*'), '')
+          .replaceFirst(RegExp(r'```\s*$'), '')
+          .trim();
+    }
+    final first = trimmed.indexOf('{');
+    final last = trimmed.lastIndexOf('}');
+    if (first >= 0 && last > first) {
+      return trimmed.substring(first, last + 1);
+    }
+    return trimmed;
+  }
+
+  String _extractHttpError(String body, int code) {
+    try {
+      final decoded = jsonDecode(body);
+      final msg = decoded['error']?['message']?.toString() ??
+          decoded['errors']?[0]?['message']?.toString();
+      if (msg != null && msg.isNotEmpty) return '$msg (HTTP $code)';
+    } catch (_) {}
+    return 'HTTP $code';
+  }
+}
