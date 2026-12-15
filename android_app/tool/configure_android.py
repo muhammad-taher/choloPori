@@ -92,6 +92,14 @@ def patch_gradle(app_dir: Path) -> None:
         p.write_text(updated, encoding="utf-8")
 
 
+def cleanup_template_test(app_dir: Path) -> None:
+    widget_test = app_dir / "test" / "widget_test.dart"
+    if widget_test.is_file():
+        content = widget_test.read_text(encoding="utf-8", errors="ignore")
+        if "MyApp" in content:
+            widget_test.unlink()
+
+
 def main() -> None:
     root = Path(__file__).resolve().parent.parent
     manifest = root / "android" / "app" / "src" / "main" / "AndroidManifest.xml"
@@ -99,6 +107,7 @@ def main() -> None:
         raise FileNotFoundError(f"Missing {manifest}; run 'flutter create --platforms=android .' first.")
     patch_manifest(manifest)
     patch_gradle(root)
+    cleanup_template_test(root)
     print("Configured AndroidManifest.xml and Gradle minSdk=21, compileSdk=35 successfully.")
 
 

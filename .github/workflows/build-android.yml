@@ -37,13 +37,26 @@ jobs:
       - name: Analyze & Run Flutter Tests
         working-directory: android_app
         run: |
-          flutter analyze --no-fatal-infos
-          flutter test
+          set -o pipefail
+          LOG=/tmp/analyze_test.log
+          (flutter analyze --no-fatal-infos && flutter test) 2>&1 | tee "$LOG" || {
+            grep -v '^[[:space:]]*$' "$LOG" | tail -n 10 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          }
 
       - name: Build Release APK
         working-directory: android_app
         run: |
-          flutter build apk --release
+          set -o pipefail
+          LOG=/tmp/build_apk.log
+          flutter build apk --release 2>&1 | tee "$LOG" || {
+            grep -v '^[[:space:]]*$' "$LOG" | tail -n 10 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          }
           cp build/app/outputs/flutter-apk/app-release.apk ../CholoPori-Android.apk
 
       - name: Upload CholoPori Android APK
