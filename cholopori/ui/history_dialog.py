@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from cholopori.database import DatabaseManager
 from cholopori.models import HistoryEntry, ReadingSession
+from cholopori.ui.widgets import clamp_window_to_screen
 
 
 class HistoryAndSessionsDialog(QDialog):
@@ -32,8 +33,7 @@ class HistoryAndSessionsDialog(QDialog):
     def __init__(self, db: DatabaseManager, initial_tab: int = 0, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Reading History & Saved Sessions")
-        self.setMinimumSize(760, 520)
-        self.resize(840, 560)
+        clamp_window_to_screen(self, 840, 560, min_w=540, min_h=400)
         self._db = db
         self._history_entries: list[HistoryEntry] = []
         self._sessions: list[ReadingSession] = []

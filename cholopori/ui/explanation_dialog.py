@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from cholopori.models import EasyBanglaExplanation
+from cholopori.ui.widgets import clamp_window_to_screen
 
 
 class EasyBanglaDialog(QDialog):
@@ -31,8 +32,7 @@ class EasyBanglaDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Easy Bangla Explanation — সহজ বাংলা ব্যাখ্যা")
-        self.setMinimumSize(520, 420)
-        self.resize(580, 500)
+        clamp_window_to_screen(self, 580, 500, min_w=400, min_h=320)
         self._bangla_font = QFont(bangla_font_family, 14)
         self._explanation: EasyBanglaExplanation | None = None
 

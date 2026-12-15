@@ -489,3 +489,50 @@ def test_voice_mode_highlights_visible_word_and_bangla_phrase(qtbot, tmp_path):
     qtbot.waitUntil(lambda: stopped["flag"] is True, timeout=3000)
     assert win.voice_mode_btn.text() == "Voice Mode"
 
+
+def test_responsive_layout_preserves_button_text_at_narrow_and_wide_dimensions(qtbot, tmp_path):
+    from PySide6.QtWidgets import QApplication
+
+    db = DatabaseManager(tmp_path / "responsive_ui.db")
+    mgr = ApiKeyManager(db, vault_key_path=tmp_path / "vault.key", use_keyring=False)
+    win = MainWindow(db=db, key_manager=mgr)
+    qtbot.addWidget(win)
+    win.show()
+
+    header_heights: dict[int, int] = {}
+    for w, h in ((760, 580), (1024, 680), (1280, 720), (1600, 900)):
+        win.resize(w, h)
+        QApplication.processEvents()
+        qtbot.wait(30)
+        QApplication.processEvents()
+
+        header_heights[w] = win.header_frame.height()
+        for btn in win._header_buttons:
+            hint = btn.sizeHint()
+            assert btn.width() >= hint.width() - 2, (
+                f"Button {btn.text()} clipped horizontally at {w}x{h}: "
+                f"width={btn.width()} < sizeHint={hint.width()}"
+            )
+            assert btn.height() >= hint.height() - 2, (
+                f"Button {btn.text()} clipped vertically at {w}x{h}: "
+                f"height={btn.height()} < sizeHint={hint.height()}"
+            )
+            assert btn.x() >= 0 and (btn.x() + btn.width()) <= win.header_frame.width() + 2, (
+                f"Button {btn.text()} overflowed header at {w}x{h}"
+            )
+
+        assert win.ocr_image_btn.width() >= win.ocr_image_btn.sizeHint().width() - 2
+
+    # Narrow viewports wrap header controls into more rows instead of crushing labels
+    assert header_heights[760] > header_heights[1600]
+
+    settings_dlg = SettingsDialog(win.settings, db, mgr, win.ai_service)
+    qtbot.addWidget(settings_dlg)
+    assert settings_dlg.minimumWidth() <= 600
+    assert settings_dlg.minimumHeight() <= 460
+
+    history_dlg = HistoryAndSessionsDialog(db)
+    qtbot.addWidget(history_dlg)
+    assert history_dlg.minimumWidth() <= 600
+    assert history_dlg.minimumHeight() <= 460
+
