@@ -206,24 +206,40 @@ String classifyGrammaticalIdentity(
 class WordLookupService {
   final DatabaseService db;
   final Map<String, Future<WordLookupResult>> _inflight = {};
+  final Map<String, WordLookupResult> _memCache = {};
   DateTime? _googleCooldownUntil;
 
   WordLookupService(this.db);
 
-  Future<WordLookupResult?> getCached(String word) async {
+  WordLookupResult? getCachedSync(String word) {
     final low = word.trim().toLowerCase();
     if (low.isEmpty) return null;
-    final fromDb = await db.getWordDetails(low);
-    if (fromDb != null) return fromDb;
+    final mem = _memCache[low];
+    if (mem != null) return mem;
     final offline = kOfflineCoreDict[low];
     if (offline != null) {
-      return WordLookupResult(
+      final res = WordLookupResult(
         word: low,
         banglaMeaning: offline.$1,
         grammaticalIdentity: offline.$2,
         source: 'offline_dict',
         cached: true,
       );
+      _memCache[low] = res;
+      return res;
+    }
+    return null;
+  }
+
+  Future<WordLookupResult?> getCached(String word) async {
+    final syncHit = getCachedSync(word);
+    if (syncHit != null) return syncHit;
+    final low = word.trim().toLowerCase();
+    if (low.isEmpty) return null;
+    final fromDb = await db.getWordDetails(low);
+    if (fromDb != null) {
+      _memCache[low] = fromDb;
+      return fromDb;
     }
     return null;
   }
@@ -264,6 +280,7 @@ class WordLookupService {
     fetched ??= await _fetchFromMyMemory(cleaned, low);
 
     if (fetched != null && fetched.banglaMeaning.trim().isNotEmpty) {
+      _memCache[low] = fetched;
       await db.saveWordDetails(fetched);
       return fetched;
     }
@@ -383,6 +400,9 @@ class WordLookupService {
     if (unique.isEmpty) return;
 
     final existing = await db.getWordDetailsBatch(unique);
+    for (final entry in existing.entries) {
+      _memCache[entry.key] = entry.value;
+    }
     final missing = unique.where((w) => !existing.containsKey(w)).toList();
     if (missing.isEmpty) return;
 
@@ -417,14 +437,14 @@ class WordLookupService {
           final bn = lines[k].trim();
           final en = chunk[k];
           if (bn.isNotEmpty) {
-            toSave.add(
-              WordLookupResult(
-                word: en,
-                banglaMeaning: bn,
-                grammaticalIdentity: classifyGrammaticalIdentity(en),
-                source: 'google_prefetch',
-              ),
+            final res = WordLookupResult(
+              word: en,
+              banglaMeaning: bn,
+              grammaticalIdentity: classifyGrammaticalIdentity(en),
+              source: 'google_prefetch',
             );
+            _memCache[en] = res;
+            toSave.add(res);
           }
         }
       } catch (_) {}

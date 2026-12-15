@@ -31,6 +31,10 @@ class PanelStyleSettings {
     this.padding = 12.0,
   });
 
+  String get visualSignature =>
+      '$fontFamily|$fontSize|$fontWeight|$lineSpacing|$letterSpacing|'
+      '$textColor|$highlightBgColor|$highlightTextColor|$fallbackHighlightBgColor';
+
   PanelStyleSettings copyWith({
     String? fontFamily,
     double? fontSize,
@@ -111,6 +115,10 @@ class AppSettings {
   bool readModeEnabled;
   bool showDetailsPanel;
   int rotationTurns; // 0, 1 (90° right), 3 (90° left)
+  double portraitEnRatio;
+  double portraitBnRatio;
+  double wideEnRatio;
+  double wideBnRatio;
   PanelStyleSettings englishPanel;
   PanelStyleSettings banglaPanel;
   PanelStyleSettings detailsPanel;
@@ -126,6 +134,10 @@ class AppSettings {
     this.readModeEnabled = true,
     this.showDetailsPanel = true,
     this.rotationTurns = 0,
+    this.portraitEnRatio = 0.40,
+    this.portraitBnRatio = 0.38,
+    this.wideEnRatio = 0.45,
+    this.wideBnRatio = 0.68,
     PanelStyleSettings? englishPanel,
     PanelStyleSettings? banglaPanel,
     PanelStyleSettings? detailsPanel,
@@ -165,6 +177,10 @@ class AppSettings {
     bool? readModeEnabled,
     bool? showDetailsPanel,
     int? rotationTurns,
+    double? portraitEnRatio,
+    double? portraitBnRatio,
+    double? wideEnRatio,
+    double? wideBnRatio,
     PanelStyleSettings? englishPanel,
     PanelStyleSettings? banglaPanel,
     PanelStyleSettings? detailsPanel,
@@ -180,6 +196,10 @@ class AppSettings {
       readModeEnabled: readModeEnabled ?? this.readModeEnabled,
       showDetailsPanel: showDetailsPanel ?? this.showDetailsPanel,
       rotationTurns: rotationTurns ?? this.rotationTurns,
+      portraitEnRatio: portraitEnRatio ?? this.portraitEnRatio,
+      portraitBnRatio: portraitBnRatio ?? this.portraitBnRatio,
+      wideEnRatio: wideEnRatio ?? this.wideEnRatio,
+      wideBnRatio: wideBnRatio ?? this.wideBnRatio,
       englishPanel: englishPanel ?? this.englishPanel.copyWith(),
       banglaPanel: banglaPanel ?? this.banglaPanel.copyWith(),
       detailsPanel: detailsPanel ?? this.detailsPanel.copyWith(),
@@ -197,6 +217,10 @@ class AppSettings {
         'readModeEnabled': readModeEnabled,
         'showDetailsPanel': showDetailsPanel,
         'rotationTurns': rotationTurns,
+        'portraitEnRatio': portraitEnRatio,
+        'portraitBnRatio': portraitBnRatio,
+        'wideEnRatio': wideEnRatio,
+        'wideBnRatio': wideBnRatio,
         'englishPanel': englishPanel.toJson(),
         'banglaPanel': banglaPanel.toJson(),
         'detailsPanel': detailsPanel.toJson(),
@@ -216,6 +240,14 @@ class AppSettings {
       readModeEnabled: json['readModeEnabled'] as bool? ?? true,
       showDetailsPanel: json['showDetailsPanel'] as bool? ?? true,
       rotationTurns: (json['rotationTurns'] as num?)?.toInt() ?? 0,
+      portraitEnRatio:
+          ((json['portraitEnRatio'] as num?)?.toDouble() ?? 0.40).clamp(0.14, 0.72),
+      portraitBnRatio:
+          ((json['portraitBnRatio'] as num?)?.toDouble() ?? 0.38).clamp(0.14, 0.72),
+      wideEnRatio:
+          ((json['wideEnRatio'] as num?)?.toDouble() ?? 0.45).clamp(0.22, 0.78),
+      wideBnRatio:
+          ((json['wideBnRatio'] as num?)?.toDouble() ?? 0.68).clamp(0.25, 0.82),
       englishPanel: json['englishPanel'] is Map<String, dynamic>
           ? PanelStyleSettings.fromJson(
               json['englishPanel'] as Map<String, dynamic>,
@@ -247,8 +279,12 @@ class AlignmentPair {
       };
 
   factory AlignmentPair.fromJson(Map<String, dynamic> json) => AlignmentPair(
-        enPhrase: json['en_phrase']?.toString() ?? '',
-        bnPhrase: json['bn_phrase']?.toString() ?? '',
+        enPhrase: (json['en_phrase'] ?? json['en'] ?? json['english'])
+                ?.toString() ??
+            '',
+        bnPhrase: (json['bn_phrase'] ?? json['bn'] ?? json['bangla'])
+                ?.toString() ??
+            '',
       );
 }
 

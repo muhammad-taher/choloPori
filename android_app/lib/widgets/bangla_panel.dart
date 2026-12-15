@@ -38,6 +38,16 @@ class _BanglaPanelState extends State<BanglaPanel> {
   final ScrollController _scrollController = ScrollController();
   String _selectedBangla = '';
 
+  TextSpan? _cachedSpan;
+  String? _cachedText;
+  int? _cachedHlStart;
+  int? _cachedHlEnd;
+  bool? _cachedFallback;
+  List<(int, int)>? _cachedMatches;
+  int? _cachedMatchesLen;
+  int? _cachedActiveIdx;
+  String? _cachedStyleSig;
+
   @override
   void dispose() {
     _scrollController.dispose();
@@ -51,102 +61,134 @@ class _BanglaPanelState extends State<BanglaPanel> {
         widget.highlightedStart != null &&
         widget.translatedText.isNotEmpty &&
         _scrollController.hasClients) {
-      final ratio = (widget.highlightedStart! / widget.translatedText.length)
-          .clamp(0.0, 1.0);
-      final maxExtent = _scrollController.position.maxScrollExtent;
+      final pos = _scrollController.position;
+      final maxExtent = pos.maxScrollExtent;
       if (maxExtent > 0) {
+        final ratio = (widget.highlightedStart! / widget.translatedText.length)
+            .clamp(0.0, 1.0);
         final target = (maxExtent * ratio - 40).clamp(0.0, maxExtent);
-        _scrollController.animateTo(
-          target,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOut,
-        );
+        if ((target - pos.pixels).abs() >= pos.viewportDimension * 0.35) {
+          _scrollController.animateTo(
+            target,
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOut,
+          );
+        }
       }
     }
   }
 
   TextSpan _buildBanglaSpan(TextStyle baseStyle) {
     final text = widget.translatedText;
+    final hlStart = widget.highlightedStart;
+    final hlEnd = widget.highlightedEnd;
+    final fallback = widget.isSentenceFallback;
+    final matches = widget.searchMatches;
+    final activeIdx = widget.activeSearchIdx;
+    final sig = widget.style.visualSignature;
+
+    if (_cachedSpan != null &&
+        _cachedText == text &&
+        _cachedHlStart == hlStart &&
+        _cachedHlEnd == hlEnd &&
+        _cachedFallback == fallback &&
+        identical(_cachedMatches, matches) &&
+        _cachedMatchesLen == matches.length &&
+        _cachedActiveIdx == activeIdx &&
+        _cachedStyleSig == sig) {
+      return _cachedSpan!;
+    }
+
+    final TextSpan built;
     if (text.isEmpty) {
-      return TextSpan(
+      built = TextSpan(
         text:
             'এখানে বাংলা অনুবাদ দেখা যাবে।\n\nইংরেজি লেখা দিয়ে Translate চাপুন — তারপর Read Mode বা Voice Mode দিয়ে শব্দের সাথে সাথে বাংলা অর্থ দেখুন।',
         style: baseStyle.copyWith(
           color: baseStyle.color?.withValues(alpha: 0.45),
         ),
       );
-    }
+    } else {
+      final hasHl =
+          hlStart != null && hlEnd != null && hlEnd > hlStart && hlStart >= 0 && hlEnd <= text.length;
 
-    final hlStart = widget.highlightedStart;
-    final hlEnd = widget.highlightedEnd;
-    final hasHl =
-        hlStart != null && hlEnd != null && hlEnd > hlStart && hlStart >= 0 && hlEnd <= text.length;
-
-    final boundaries = <int>{0, text.length};
-    if (hasHl) {
-      boundaries.add(hlStart);
-      boundaries.add(hlEnd);
-    }
-    for (final (s, e) in widget.searchMatches) {
-      if (s >= 0 && e <= text.length && e > s) {
-        boundaries.add(s);
-        boundaries.add(e);
+      final boundaries = <int>{0, text.length};
+      if (hasHl) {
+        boundaries.add(hlStart);
+        boundaries.add(hlEnd);
       }
-    }
-    final sorted = boundaries.toList()..sort();
-
-    final hlBg = widget.isSentenceFallback
-        ? parseHexColor(widget.style.fallbackHighlightBgColor)
-        : parseHexColor(widget.style.highlightBgColor);
-    final hlFg = parseHexColor(widget.style.highlightTextColor);
-    final spans = <InlineSpan>[];
-
-    for (var i = 0; i < sorted.length - 1; i++) {
-      final a = sorted[i];
-      final b = sorted[i + 1];
-      if (b <= a) continue;
-      final slice = text.substring(a, b);
-      final inHl = hasHl && a >= hlStart && b <= hlEnd;
-
-      var inSearch = false;
-      var isActiveSearch = false;
-      for (var k = 0; k < widget.searchMatches.length; k++) {
-        final (ms, me) = widget.searchMatches[k];
-        if (a >= ms && b <= me) {
-          inSearch = true;
-          if (k == widget.activeSearchIdx) isActiveSearch = true;
-          break;
+      for (final (s, e) in matches) {
+        if (s >= 0 && e <= text.length && e > s) {
+          boundaries.add(s);
+          boundaries.add(e);
         }
       }
+      final sorted = boundaries.toList()..sort();
 
-      if (inHl) {
-        spans.add(
-          TextSpan(
-            text: slice,
-            style: baseStyle.copyWith(
-              backgroundColor: hlBg,
-              color: hlFg,
-              fontWeight: FontWeight.w600,
+      final hlBg = fallback
+          ? parseHexColor(widget.style.fallbackHighlightBgColor)
+          : parseHexColor(widget.style.highlightBgColor);
+      final hlFg = parseHexColor(widget.style.highlightTextColor);
+      final spans = <InlineSpan>[];
+
+      for (var i = 0; i < sorted.length - 1; i++) {
+        final a = sorted[i];
+        final b = sorted[i + 1];
+        if (b <= a) continue;
+        final slice = text.substring(a, b);
+        final inHl = hasHl && a >= hlStart && b <= hlEnd;
+
+        var inSearch = false;
+        var isActiveSearch = false;
+        for (var k = 0; k < matches.length; k++) {
+          final (ms, me) = matches[k];
+          if (a >= ms && b <= me) {
+            inSearch = true;
+            if (k == activeIdx) isActiveSearch = true;
+            break;
+          }
+        }
+
+        if (inHl) {
+          spans.add(
+            TextSpan(
+              text: slice,
+              style: baseStyle.copyWith(
+                backgroundColor: hlBg,
+                color: hlFg,
+                fontWeight: FontWeight.w600,
+              ),
             ),
-          ),
-        );
-      } else if (inSearch) {
-        spans.add(
-          TextSpan(
-            text: slice,
-            style: baseStyle.copyWith(
-              backgroundColor: isActiveSearch
-                  ? const Color(0xFFFB923C)
-                  : const Color(0xFFFDE68A),
-              color: const Color(0xFF111827),
+          );
+        } else if (inSearch) {
+          spans.add(
+            TextSpan(
+              text: slice,
+              style: baseStyle.copyWith(
+                backgroundColor: isActiveSearch
+                    ? const Color(0xFFFB923C)
+                    : const Color(0xFFFDE68A),
+                color: const Color(0xFF111827),
+              ),
             ),
-          ),
-        );
-      } else {
-        spans.add(TextSpan(text: slice, style: baseStyle));
+          );
+        } else {
+          spans.add(TextSpan(text: slice, style: baseStyle));
+        }
       }
+      built = TextSpan(children: spans);
     }
-    return TextSpan(children: spans);
+
+    _cachedSpan = built;
+    _cachedText = text;
+    _cachedHlStart = hlStart;
+    _cachedHlEnd = hlEnd;
+    _cachedFallback = fallback;
+    _cachedMatches = matches;
+    _cachedMatchesLen = matches.length;
+    _cachedActiveIdx = activeIdx;
+    _cachedStyleSig = sig;
+    return built;
   }
 
   @override

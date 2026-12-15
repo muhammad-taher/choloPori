@@ -423,12 +423,19 @@ TranslationDocument buildAlignedDocument({
           usedEn,
           isEnglish: true,
         );
-        final bnMatch = _findSpanWithCursor(
-          bnText,
-          p.bnPhrase,
-          usedBn,
-          isEnglish: false,
-        );
+        final bnMatch =
+            _findSpanWithCursor(
+              bnText,
+              p.bnPhrase,
+              usedBn,
+              isEnglish: false,
+            ) ??
+            _findSpanWithCursor(
+              bnText,
+              p.bnPhrase,
+              const [],
+              isEnglish: false,
+            );
         if (enMatch != null && bnMatch != null) {
           usedEn.add(enMatch);
           usedBn.add(bnMatch);
@@ -447,9 +454,17 @@ TranslationDocument buildAlignedDocument({
       }
     }
 
-    if (phrases.isEmpty && enSpans.isNotEmpty && bnSpans.isNotEmpty) {
+    // Ensure full phrase coverage across every punctuation span even when AI pairs are sparse
+    if (enSpans.isNotEmpty && bnSpans.isNotEmpty) {
       for (var i = 0; i < enSpans.length; i++) {
         final (es, ee) = enSpans[i];
+        final absEs = src.start + es;
+        final absEe = src.start + ee;
+        final alreadyCovered = phrases.any(
+          (p) => p.enStart < absEe && p.enEnd > absEs,
+        );
+        if (alreadyCovered) continue;
+
         final enMid = ((es + ee) / 2.0) /
             (src.text.isEmpty ? 1.0 : src.text.length.toDouble());
         var bestBnIdx = 0;
@@ -467,8 +482,8 @@ TranslationDocument buildAlignedDocument({
         final (bs, be) = bnSpans[bestBnIdx];
         phrases.add(
           AlignedPhrase(
-            enStart: src.start + es,
-            enEnd: src.start + ee,
+            enStart: absEs,
+            enEnd: absEe,
             bnStart: bnStart + bs,
             bnEnd: bnStart + be,
             enText: src.text.substring(es, ee),
@@ -506,8 +521,22 @@ TranslationDocument buildAlignedDocument({
 
 class AlignmentLookupIndex {
   final TranslationDocument? document;
+  late final Map<int, List<(int, int)>> _enSpansById;
+  late final Map<int, List<(int, int)>> _bnSpansById;
 
-  AlignmentLookupIndex(this.document);
+  AlignmentLookupIndex(this.document) {
+    final enMap = <int, List<(int, int)>>{};
+    final bnMap = <int, List<(int, int)>>{};
+    final doc = document;
+    if (doc != null) {
+      for (final seg in doc.sentences) {
+        enMap[seg.id] = splitIntoPhrases(seg.enText, isEnglish: true);
+        bnMap[seg.id] = splitIntoPhrases(seg.bnText, isEnglish: false);
+      }
+    }
+    _enSpansById = enMap;
+    _bnSpansById = bnMap;
+  }
 
   bool get isReady => document != null && document!.sentences.isNotEmpty;
 
@@ -545,8 +574,10 @@ class AlignmentLookupIndex {
         findSentenceAtEnglishPos(wStart);
     if (seg == null) return null;
 
-    final enSpans = splitIntoPhrases(seg.enText, isEnglish: true);
-    final bnSpans = splitIntoPhrases(seg.bnText, isEnglish: false);
+    final enSpans = _enSpansById[seg.id] ??
+        splitIntoPhrases(seg.enText, isEnglish: true);
+    final bnSpans = _bnSpansById[seg.id] ??
+        splitIntoPhrases(seg.bnText, isEnglish: false);
     final relWordStart = wStart - seg.enStart;
     final relWordEnd = wEnd - seg.enStart;
 
@@ -600,10 +631,14 @@ class AlignmentLookupIndex {
     // Tier 2: Stored AI phrase alignments mapped cleanly to Bangla punctuation span
     if (seg.phrases.isNotEmpty && bnSpans.isNotEmpty) {
       final touching = seg.phrases
-          .where((p) => p.enStart <= wEnd && p.enEnd >= wStart)
+          .where((p) => p.enStart < wEnd && p.enEnd > wStart)
           .toList();
       if (touching.isNotEmpty) {
-        touching.sort((a, b) => b.confidence.compareTo(a.confidence));
+        touching.sort((a, b) {
+          final cmpConf = b.confidence.compareTo(a.confidence);
+          if (cmpConf != 0) return cmpConf;
+          return (a.enEnd - a.enStart).compareTo(b.enEnd - b.enStart);
+        });
         final best = touching.first;
         if (bnSpans.length == 1) {
           return AlignmentLookupMatch(
@@ -618,24 +653,37 @@ class AlignmentLookupIndex {
             confidence: best.confidence,
           );
         }
-        final relBnMid = (best.bnStart + best.bnEnd) / 2.0 - seg.bnStart;
+        final relStart = best.bnStart - seg.bnStart;
+        final relEnd = best.bnEnd - seg.bnStart;
+        final relBnMid = (relStart + relEnd) / 2.0;
+
+        var chosen = bnSpans.first;
+        var bestOverlap = -1;
+        var bestDist = double.infinity;
         for (final (bs, be) in bnSpans) {
-          if (relBnMid >= bs && relBnMid <= be) {
-            final bsAbs = seg.bnStart + bs;
-            final beAbs = seg.bnStart + be;
-            return AlignmentLookupMatch(
-              sentenceId: seg.id,
-              enWordStart: wStart,
-              enWordEnd: wEnd,
-              enWord: word,
-              bnStart: bsAbs,
-              bnEnd: beAbs,
-              bnMatchedText: document!.translatedText.substring(bsAbs, beAbs),
-              isSentenceFallback: false,
-              confidence: best.confidence,
-            );
+          final overlap =
+              (relEnd < be ? relEnd : be) - (relStart > bs ? relStart : bs);
+          final dist = (((bs + be) / 2.0) - relBnMid).abs();
+          if (overlap > bestOverlap ||
+              (overlap == bestOverlap && dist < bestDist)) {
+            bestOverlap = overlap;
+            bestDist = dist;
+            chosen = (bs, be);
           }
         }
+        final bsAbs = seg.bnStart + chosen.$1;
+        final beAbs = seg.bnStart + chosen.$2;
+        return AlignmentLookupMatch(
+          sentenceId: seg.id,
+          enWordStart: wStart,
+          enWordEnd: wEnd,
+          enWord: word,
+          bnStart: bsAbs,
+          bnEnd: beAbs,
+          bnMatchedText: document!.translatedText.substring(bsAbs, beAbs),
+          isSentenceFallback: false,
+          confidence: best.confidence,
+        );
       }
     }
 

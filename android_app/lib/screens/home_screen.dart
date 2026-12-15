@@ -79,6 +79,8 @@ class _HomeScreenState extends State<HomeScreen> {
   int _activeSearchIdx = 0;
 
   Timer? _autoTranslateTimer;
+  Timer? _saveMetaTimer;
+  Timer? _wordCountTimer;
 
   @override
   void initState() {
@@ -93,6 +95,8 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     _autoTranslateTimer?.cancel();
+    _saveMetaTimer?.cancel();
+    _wordCountTimer?.cancel();
     _voiceService.stop();
     _englishCtrl.dispose();
     _searchCtrl.dispose();
@@ -116,7 +120,7 @@ class _HomeScreenState extends State<HomeScreen> {
     await _loadSampleArticle();
   }
 
-  void _saveWorkspaceMeta() {
+  void _writeWorkspaceMetaNow() {
     final payload = jsonEncode({
       'source_text': _englishCtrl.text,
       'translated_text': _currentDoc?.translatedText ?? '',
@@ -127,18 +131,46 @@ class _HomeScreenState extends State<HomeScreen> {
     widget.db.setMeta('last_workspace', payload);
   }
 
+  void _saveWorkspaceMeta({bool immediate = false}) {
+    _saveMetaTimer?.cancel();
+    if (immediate) {
+      _writeWorkspaceMetaNow();
+      return;
+    }
+    _saveMetaTimer = Timer(
+      const Duration(milliseconds: 600),
+      () {
+        if (mounted) _writeWorkspaceMetaNow();
+      },
+    );
+  }
+
   void _onEnglishTextEdited() {
     if (_settingProgrammatically) return;
-    final words = RegExp(r'\b\w+\b').allMatches(_englishCtrl.text).length;
-    setState(() {
-      _wordCount = words;
-      _translationDirty = true;
-      _enHighlightStart = null;
-      _enHighlightEnd = null;
-      _bnHighlightStart = null;
-      _bnHighlightEnd = null;
-      if (_currentDoc != null) {
-        _alignmentBadge = 'Edited (re-translate)';
+    final needsStateUpdate = !_translationDirty ||
+        _enHighlightStart != null ||
+        _enHighlightEnd != null ||
+        _bnHighlightStart != null ||
+        _bnHighlightEnd != null ||
+        (_currentDoc != null && _alignmentBadge != 'Edited (re-translate)');
+    if (needsStateUpdate) {
+      setState(() {
+        _translationDirty = true;
+        _enHighlightStart = null;
+        _enHighlightEnd = null;
+        _bnHighlightStart = null;
+        _bnHighlightEnd = null;
+        if (_currentDoc != null) {
+          _alignmentBadge = 'Edited (re-translate)';
+        }
+      });
+    }
+    _wordCountTimer?.cancel();
+    _wordCountTimer = Timer(const Duration(milliseconds: 160), () {
+      if (!mounted) return;
+      final words = RegExp(r'\b\w+\b').allMatches(_englishCtrl.text).length;
+      if (words != _wordCount) {
+        setState(() => _wordCount = words);
       }
     });
     _saveWorkspaceMeta();
@@ -254,7 +286,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ? 'Translated — touch any English word to highlight!'
             : 'Translation ready!';
       });
-      _saveWorkspaceMeta();
+      _saveWorkspaceMeta(immediate: true);
     } catch (exc) {
       if (!mounted) return;
       setState(() => _translating = false);
@@ -278,13 +310,16 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
+    final seq = ++_lookupSeq;
     final (wStart, wEnd) = bounds;
     final touchedWord = text.substring(wStart, wEnd);
 
-    final cached = await _wordLookupService.getCached(touchedWord);
-    final cachedMeanings = (cached != null && cached.banglaMeaning.isNotEmpty)
-        ? [cached.banglaMeaning, ...cached.extraMeanings]
-        : null;
+    // 0ms synchronous cache hit avoids SQLite delay during rapid word tapping
+    final syncCached = _wordLookupService.getCachedSync(touchedWord);
+    final syncMeanings =
+        (syncCached != null && syncCached.banglaMeaning.isNotEmpty)
+            ? [syncCached.banglaMeaning, ...syncCached.extraMeanings]
+            : null;
 
     int? bnStart;
     int? bnEnd;
@@ -295,7 +330,7 @@ class _HomeScreenState extends State<HomeScreen> {
       final match = _alignmentIndex.lookupAtEnglishPos(
         text,
         charPos,
-        wordMeanings: cachedMeanings,
+        wordMeanings: syncMeanings,
       );
       if (match != null) {
         bnStart = match.bnStart;
@@ -305,7 +340,6 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     }
 
-    if (!mounted) return;
     setState(() {
       _enHighlightStart = wStart;
       _enHighlightEnd = wEnd;
@@ -319,8 +353,8 @@ class _HomeScreenState extends State<HomeScreen> {
       } else {
         _statusBarText = '${statusPrefix}Word: "$touchedWord"';
       }
-      if (cached != null) {
-        _detailsResult = cached;
+      if (syncCached != null) {
+        _detailsResult = syncCached;
         _detailsLoadingWord = null;
         _detailsGrammarHint = null;
       } else {
@@ -330,14 +364,14 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     });
 
-    if (cached == null) {
-      final seq = ++_lookupSeq;
+    if (syncCached == null) {
       final lookedUp = await _wordLookupService.lookupWord(touchedWord);
       if (!mounted || seq != _lookupSeq) return;
 
-      // Refine Bangla phrase highlight once Google Translate meaning arrives
+      // Refine Bangla phrase highlight once SQLite/Google Translate meaning arrives
       int? refinedStart = _bnHighlightStart;
       int? refinedEnd = _bnHighlightEnd;
+      var refinedFallback = _bnSentenceFallback;
       var refinedPrev = '';
       if (_alignmentIndex.isReady &&
           !_translationDirty &&
@@ -350,6 +384,7 @@ class _HomeScreenState extends State<HomeScreen> {
         if (refined != null) {
           refinedStart = refined.bnStart;
           refinedEnd = refined.bnEnd;
+          refinedFallback = refined.isSentenceFallback;
           refinedPrev = refined.bnMatchedText;
         }
       }
@@ -361,6 +396,7 @@ class _HomeScreenState extends State<HomeScreen> {
         if (refinedStart != null && refinedEnd != null) {
           _bnHighlightStart = refinedStart;
           _bnHighlightEnd = refinedEnd;
+          _bnSentenceFallback = refinedFallback;
           if (refinedPrev.isNotEmpty) {
             final shortPrev = refinedPrev.length > 75
                 ? '${refinedPrev.substring(0, 72)}...'
@@ -1037,74 +1073,142 @@ class _HomeScreenState extends State<HomeScreen> {
                   child: LayoutBuilder(
                     builder: (ctx, constraints) {
                       final isWide = constraints.maxWidth >= 700;
-                      final enPanel = TouchableEnglishPanel(
-                        controller: _englishCtrl,
-                        style: _settings.englishPanel,
-                        theme: preset,
-                        readMode: _settings.readModeEnabled,
-                        sourceText: _englishCtrl.text,
-                        highlightedStart: _enHighlightStart,
-                        highlightedEnd: _enHighlightEnd,
-                        searchMatches: _searchTarget == 'english'
-                            ? _searchMatches
-                            : const [],
-                        activeSearchIdx: _activeSearchIdx,
-                        wordCount: _wordCount,
-                        onWordTouched: (offset) => _inspectEnglishAtOffset(offset),
-                        onCopy: () {
-                          Clipboard.setData(
-                            ClipboardData(text: _englishCtrl.text),
-                          );
-                          _showMessage('English text copied.');
-                        },
-                        onUploadImageOcr: _pickImageForOcr,
+                      final enPanel = RepaintBoundary(
+                        child: TouchableEnglishPanel(
+                          controller: _englishCtrl,
+                          style: _settings.englishPanel,
+                          theme: preset,
+                          readMode: _settings.readModeEnabled,
+                          sourceText: _englishCtrl.text,
+                          highlightedStart: _enHighlightStart,
+                          highlightedEnd: _enHighlightEnd,
+                          searchMatches: _searchTarget == 'english'
+                              ? _searchMatches
+                              : const [],
+                          activeSearchIdx: _activeSearchIdx,
+                          wordCount: _wordCount,
+                          onWordTouched: (offset) =>
+                              _inspectEnglishAtOffset(offset),
+                          onCopy: () {
+                            Clipboard.setData(
+                              ClipboardData(text: _englishCtrl.text),
+                            );
+                            _showMessage('English text copied.');
+                          },
+                          onUploadImageOcr: _pickImageForOcr,
+                        ),
                       );
 
-                      final bnPanel = BanglaPanel(
-                        style: _settings.banglaPanel,
-                        theme: preset,
-                        translatedText: _currentDoc?.translatedText ?? '',
-                        highlightedStart: _bnHighlightStart,
-                        highlightedEnd: _bnHighlightEnd,
-                        isSentenceFallback: _bnSentenceFallback,
-                        alignmentStatus: _alignmentBadge,
-                        searchMatches: _searchTarget == 'bangla'
-                            ? _searchMatches
-                            : const [],
-                        activeSearchIdx: _activeSearchIdx,
-                        onCopy: () {
-                          Clipboard.setData(
-                            ClipboardData(
-                              text: _currentDoc?.translatedText ?? '',
-                            ),
-                          );
-                          _showMessage('Bangla translation copied.');
-                        },
-                        onExplainRequested: _openEasyBangla,
+                      final bnPanel = RepaintBoundary(
+                        child: BanglaPanel(
+                          style: _settings.banglaPanel,
+                          theme: preset,
+                          translatedText: _currentDoc?.translatedText ?? '',
+                          highlightedStart: _bnHighlightStart,
+                          highlightedEnd: _bnHighlightEnd,
+                          isSentenceFallback: _bnSentenceFallback,
+                          alignmentStatus: _alignmentBadge,
+                          searchMatches: _searchTarget == 'bangla'
+                              ? _searchMatches
+                              : const [],
+                          activeSearchIdx: _activeSearchIdx,
+                          onCopy: () {
+                            Clipboard.setData(
+                              ClipboardData(
+                                text: _currentDoc?.translatedText ?? '',
+                              ),
+                            );
+                            _showMessage('Bangla translation copied.');
+                          },
+                          onExplainRequested: _openEasyBangla,
+                        ),
                       );
 
-                      final detailsPanel = WordDetailsPanel(
-                        style: _settings.detailsPanel,
-                        theme: preset,
-                        result: _detailsResult,
-                        loadingWord: _detailsLoadingWord,
-                        grammarHint: _detailsGrammarHint,
-                        onCustomizeStyle: () => _openSettings(tab: 3),
+                      final detailsPanel = RepaintBoundary(
+                        child: WordDetailsPanel(
+                          style: _settings.detailsPanel,
+                          theme: preset,
+                          result: _detailsResult,
+                          loadingWord: _detailsLoadingWord,
+                          grammarHint: _detailsGrammarHint,
+                          onCustomizeStyle: () => _openSettings(tab: 3),
+                        ),
                       );
+
+                      Future<void> resetSectionSizes() async {
+                        setState(() {
+                          _settings.portraitEnRatio = 0.40;
+                          _settings.portraitBnRatio = 0.38;
+                          _settings.wideEnRatio = 0.45;
+                          _settings.wideBnRatio = 0.68;
+                          _statusBarText =
+                              'Section sizes reset (double-tap divider anytime).';
+                        });
+                        await widget.db.saveSettings(_settings);
+                      }
 
                       if (isWide) {
+                        final usableW = (constraints.maxWidth - 18.0)
+                            .clamp(200.0, double.infinity);
+                        final wideEnR = _settings.wideEnRatio.clamp(0.22, 0.78);
+                        final wideRightR = 1.0 - wideEnR;
+                        final rightH = (constraints.maxHeight -
+                                (_settings.showDetailsPanel ? 18.0 : 0.0))
+                            .clamp(120.0, double.infinity);
+                        final wideBnR = _settings.wideBnRatio.clamp(0.25, 0.82);
+                        final wideDetR = 1.0 - wideBnR;
+
                         return Row(
                           children: [
-                            Expanded(flex: 5, child: enPanel),
-                            const SizedBox(width: 8),
                             Expanded(
-                              flex: 6,
+                              flex: (wideEnR * 1000).round(),
+                              child: enPanel,
+                            ),
+                            _SectionDragHandle(
+                              axis: Axis.vertical,
+                              borderColor: border,
+                              accentColor: accent,
+                              onDragDelta: (dx) {
+                                setState(() {
+                                  _settings.wideEnRatio =
+                                      (_settings.wideEnRatio + dx / usableW)
+                                          .clamp(0.22, 0.78);
+                                });
+                              },
+                              onDragEnd: () => widget.db.saveSettings(_settings),
+                              onDoubleTap: resetSectionSizes,
+                            ),
+                            Expanded(
+                              flex: (wideRightR * 1000).round(),
                               child: Column(
                                 children: [
-                                  Expanded(flex: 7, child: bnPanel),
+                                  Expanded(
+                                    flex: _settings.showDetailsPanel
+                                        ? (wideBnR * 1000).round()
+                                        : 1,
+                                    child: bnPanel,
+                                  ),
                                   if (_settings.showDetailsPanel) ...[
-                                    const SizedBox(height: 8),
-                                    Expanded(flex: 3, child: detailsPanel),
+                                    _SectionDragHandle(
+                                      axis: Axis.horizontal,
+                                      borderColor: border,
+                                      accentColor: accent,
+                                      onDragDelta: (dy) {
+                                        setState(() {
+                                          _settings.wideBnRatio =
+                                              (_settings.wideBnRatio +
+                                                      dy / rightH)
+                                                  .clamp(0.25, 0.82);
+                                        });
+                                      },
+                                      onDragEnd: () =>
+                                          widget.db.saveSettings(_settings),
+                                      onDoubleTap: resetSectionSizes,
+                                    ),
+                                    Expanded(
+                                      flex: (wideDetR * 1000).round(),
+                                      child: detailsPanel,
+                                    ),
                                   ],
                                 ],
                               ),
@@ -1113,16 +1217,94 @@ class _HomeScreenState extends State<HomeScreen> {
                         );
                       }
 
-                      // Responsive 3-section portrait layout for all Android phone dimensions
+                      // Draggable & adjustable 3-section portrait layout for all Android phone dimensions
+                      final enR = _settings.portraitEnRatio.clamp(0.14, 0.72);
+                      final bnR =
+                          _settings.portraitBnRatio.clamp(0.14, 0.86 - enR);
+                      final detR = (1.0 - enR - bnR).clamp(0.14, 0.72);
+
+                      if (!_settings.showDetailsPanel) {
+                        final usableH = (constraints.maxHeight - 18.0)
+                            .clamp(120.0, double.infinity);
+                        final pairSum = (enR + bnR).clamp(0.28, 0.86);
+                        final enFrac = (enR / pairSum).clamp(0.18, 0.82);
+                        return Column(
+                          children: [
+                            Expanded(
+                              flex: (enFrac * 1000).round(),
+                              child: enPanel,
+                            ),
+                            _SectionDragHandle(
+                              axis: Axis.horizontal,
+                              borderColor: border,
+                              accentColor: accent,
+                              onDragDelta: (dy) {
+                                setState(() {
+                                  final next = (enFrac + dy / usableH)
+                                      .clamp(0.18, 0.82);
+                                  _settings.portraitEnRatio = pairSum * next;
+                                  _settings.portraitBnRatio =
+                                      pairSum * (1.0 - next);
+                                });
+                              },
+                              onDragEnd: () => widget.db.saveSettings(_settings),
+                              onDoubleTap: resetSectionSizes,
+                            ),
+                            Expanded(
+                              flex: ((1.0 - enFrac) * 1000).round(),
+                              child: bnPanel,
+                            ),
+                          ],
+                        );
+                      }
+
+                      final usableH = (constraints.maxHeight - 36.0)
+                          .clamp(120.0, double.infinity);
                       return Column(
                         children: [
-                          Expanded(flex: 4, child: enPanel),
-                          const SizedBox(height: 6),
-                          Expanded(flex: 4, child: bnPanel),
-                          if (_settings.showDetailsPanel) ...[
-                            const SizedBox(height: 6),
-                            Expanded(flex: 2, child: detailsPanel),
-                          ],
+                          Expanded(
+                            flex: (enR * 1000).round(),
+                            child: enPanel,
+                          ),
+                          _SectionDragHandle(
+                            axis: Axis.horizontal,
+                            borderColor: border,
+                            accentColor: accent,
+                            onDragDelta: (dy) {
+                              setState(() {
+                                final totalEnBn = enR + bnR;
+                                final nextEn = (enR + dy / usableH)
+                                    .clamp(0.14, totalEnBn - 0.14);
+                                _settings.portraitEnRatio = nextEn;
+                                _settings.portraitBnRatio = totalEnBn - nextEn;
+                              });
+                            },
+                            onDragEnd: () => widget.db.saveSettings(_settings),
+                            onDoubleTap: resetSectionSizes,
+                          ),
+                          Expanded(
+                            flex: (bnR * 1000).round(),
+                            child: bnPanel,
+                          ),
+                          _SectionDragHandle(
+                            axis: Axis.horizontal,
+                            borderColor: border,
+                            accentColor: accent,
+                            onDragDelta: (dy) {
+                              setState(() {
+                                final totalBnDet = bnR + detR;
+                                final nextBn = (bnR + dy / usableH)
+                                    .clamp(0.14, totalBnDet - 0.14);
+                                _settings.portraitBnRatio = nextBn;
+                              });
+                            },
+                            onDragEnd: () => widget.db.saveSettings(_settings),
+                            onDoubleTap: resetSectionSizes,
+                          ),
+                          Expanded(
+                            flex: (detR * 1000).round(),
+                            child: detailsPanel,
+                          ),
                         ],
                       );
                     },
@@ -1204,6 +1386,84 @@ class _AppBarPillButton extends StatelessWidget {
                 ),
               ],
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SectionDragHandle extends StatefulWidget {
+  final Axis axis;
+  final Color borderColor;
+  final Color accentColor;
+  final void Function(double delta) onDragDelta;
+  final VoidCallback onDragEnd;
+  final VoidCallback onDoubleTap;
+
+  const _SectionDragHandle({
+    required this.axis,
+    required this.borderColor,
+    required this.accentColor,
+    required this.onDragDelta,
+    required this.onDragEnd,
+    required this.onDoubleTap,
+  });
+
+  @override
+  State<_SectionDragHandle> createState() => _SectionDragHandleState();
+}
+
+class _SectionDragHandleState extends State<_SectionDragHandle> {
+  bool _dragging = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final isHorizontalBar = widget.axis == Axis.horizontal;
+    final pillColor =
+        _dragging ? widget.accentColor : widget.borderColor.withValues(alpha: 0.9);
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onVerticalDragStart:
+          isHorizontalBar ? (_) => setState(() => _dragging = true) : null,
+      onVerticalDragUpdate: isHorizontalBar
+          ? (details) => widget.onDragDelta(details.delta.dy)
+          : null,
+      onVerticalDragEnd: isHorizontalBar
+          ? (_) {
+              setState(() => _dragging = false);
+              widget.onDragEnd();
+            }
+          : null,
+      onVerticalDragCancel:
+          isHorizontalBar ? () => setState(() => _dragging = false) : null,
+      onHorizontalDragStart:
+          !isHorizontalBar ? (_) => setState(() => _dragging = true) : null,
+      onHorizontalDragUpdate: !isHorizontalBar
+          ? (details) => widget.onDragDelta(details.delta.dx)
+          : null,
+      onHorizontalDragEnd: !isHorizontalBar
+          ? (_) {
+              setState(() => _dragging = false);
+              widget.onDragEnd();
+            }
+          : null,
+      onHorizontalDragCancel:
+          !isHorizontalBar ? () => setState(() => _dragging = false) : null,
+      onDoubleTap: widget.onDoubleTap,
+      child: SizedBox(
+        height: isHorizontalBar ? 18 : double.infinity,
+        width: isHorizontalBar ? double.infinity : 18,
+        child: Center(
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            width: isHorizontalBar ? (_dragging ? 58 : 42) : (_dragging ? 5 : 4),
+            height: isHorizontalBar ? (_dragging ? 5 : 4) : (_dragging ? 58 : 42),
+            decoration: BoxDecoration(
+              color: pillColor,
+              borderRadius: BorderRadius.circular(99),
+            ),
           ),
         ),
       ),

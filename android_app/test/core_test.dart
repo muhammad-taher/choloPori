@@ -1,7 +1,10 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:cholopori/models/models.dart';
+import 'package:cholopori/services/ai_service.dart';
 import 'package:cholopori/services/alignment_engine.dart';
+import 'package:cholopori/services/database_service.dart';
 import 'package:cholopori/services/text_segmentation.dart';
 import 'package:cholopori/services/voice_service.dart';
 import 'package:cholopori/services/word_lookup_service.dart';
@@ -145,5 +148,115 @@ void main() {
     expect(find.text('ENGLISH TEXT'), findsOneWidget);
     expect(touchedOffset, isNull);
     ctrl.dispose();
+  });
+
+  test('Gemini multi-part thoughts and batch-2 ID renumbering align accurately', () {
+    final geminiBody = jsonEncode({
+      'candidates': [
+        {
+          'content': {
+            'parts': [
+              {'thought': true, 'text': 'Let me translate carefully...'},
+              {
+                'text': jsonEncode({
+                  'sentences': [
+                    {
+                      'id': '1',
+                      'bn_text': 'নবম বাক্যটি সুন্দর, এবং এটি স্পষ্ট।',
+                      'alignments': [
+                        {
+                          'en_phrase': 'The ninth sentence is lovely',
+                          'bn_phrase': 'নবম বাক্যটি সুন্দর',
+                        },
+                      ],
+                    },
+                    {
+                      'id': 2,
+                      'bn_text': 'দশম বাক্যটি ভালো কাজ করে।',
+                      'alignments': [
+                        {
+                          'en': 'The tenth sentence',
+                          'bn': 'দশম বাক্যটি',
+                        },
+                      ],
+                    },
+                  ],
+                }),
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    final chunk = [
+      const SourceSentence(
+        segmentId: 9,
+        paragraphIndex: 0,
+        sentenceIndex: 0,
+        text: 'The ninth sentence is lovely, and it is clear.',
+        start: 0,
+        end: 46,
+        trailingSeparator: ' ',
+      ),
+      const SourceSentence(
+        segmentId: 10,
+        paragraphIndex: 0,
+        sentenceIndex: 1,
+        text: 'The tenth sentence works well.',
+        start: 47,
+        end: 77,
+        trailingSeparator: '',
+      ),
+    ];
+
+    final raw = UnifiedAiService.extractGeminiText(geminiBody);
+    expect(raw, isNot(contains('Let me translate')));
+    final parsed = UnifiedAiService.parseSentenceJson(raw, chunk);
+    expect(parsed.length, 2);
+    expect(parsed[0].id, 9);
+    expect(parsed[1].id, 10);
+
+    final fullSrc = '${chunk[0].text} ${chunk[1].text}';
+    final doc = buildAlignedDocument(
+      sourceText: fullSrc,
+      sourceSentences: chunk,
+      translatedSentences: parsed,
+      modelUsed: 'Gemini (gemini-2.5-flash)',
+    );
+    final idx = AlignmentLookupIndex(doc);
+
+    // Sparse Gemini alignment + punctuation fallback covers both clauses of sentence 9
+    final mClause1 = idx.lookupAtEnglishPos(fullSrc, fullSrc.indexOf('lovely'));
+    expect(mClause1, isNotNull);
+    expect(mClause1!.bnMatchedText, contains('নবম বাক্যটি সুন্দর'));
+
+    final mClause2 = idx.lookupAtEnglishPos(fullSrc, fullSrc.indexOf('clear'));
+    expect(mClause2, isNotNull);
+    expect(mClause2!.bnMatchedText, contains('এবং এটি স্পষ্ট'));
+
+    final mSent10 = idx.lookupAtEnglishPos(fullSrc, fullSrc.indexOf('tenth'));
+    expect(mSent10, isNotNull);
+    expect(mSent10!.bnMatchedText, contains('দশম বাক্যটি'));
+  });
+
+  test('WordLookupService.getCachedSync & AppSettings split ratio serialization', () {
+    final svc = WordLookupService(DatabaseService());
+    final hit = svc.getCachedSync('newspaper');
+    expect(hit, isNotNull);
+    expect(hit!.banglaMeaning, 'সংবাদপত্র');
+    expect(hit.grammaticalIdentity, 'Compound Noun');
+
+    final settings = AppSettings(
+      portraitEnRatio: 0.55,
+      portraitBnRatio: 0.25,
+      wideEnRatio: 0.60,
+      wideBnRatio: 0.50,
+    );
+    final decoded = AppSettings.fromJson(settings.toJson());
+    expect(decoded.portraitEnRatio, closeTo(0.55, 0.001));
+    expect(decoded.portraitBnRatio, closeTo(0.25, 0.001));
+    expect(decoded.wideEnRatio, closeTo(0.60, 0.001));
+    expect(decoded.wideBnRatio, closeTo(0.50, 0.001));
   });
 }

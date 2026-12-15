@@ -162,7 +162,7 @@ class UnifiedAiService {
     }
 
     final results = <SentenceTranslationInput>[];
-    const batchSize = 8;
+    const batchSize = 10;
     var done = 0;
 
     for (var i = 0; i < sentences.length; i += batchSize) {
@@ -173,16 +173,19 @@ class UnifiedAiService {
       final payloadJson = jsonEncode(
         chunk.map((s) => {'id': s.segmentId, 'text': s.text}).toList(),
       );
+      final exampleId = chunk.first.segmentId;
       final prompt = '''
-Translate each English sentence into natural, standard Bangla (প্রমিত বাংলা) with Bangla dari (।) where appropriate.
-Also provide key phrase alignments (en_phrase -> bn_phrase) inside each sentence.
-Return strict JSON ONLY in this shape:
+Translate EVERY input English sentence below into natural, standard Bangla (প্রমিত বাংলা) with Bangla dari (।) where appropriate.
+CRITICAL RULES:
+1. Preserve the EXACT "id" integer from each input sentence without renumbering or skipping any sentence.
+2. Inside "alignments", pair exact English phrases copied verbatim from the input sentence with exact Bangla phrases copied verbatim from your "bn_text".
+3. Return strict JSON ONLY in this shape:
 {
   "sentences": [
     {
-      "id": 1,
+      "id": $exampleId,
       "bn_text": "বাংলা অনুবাদ।",
-      "alignments": [{"en_phrase": "English phrase", "bn_phrase": "বাংলা অংশ"}]
+      "alignments": [{"en_phrase": "exact English phrase", "bn_phrase": "বাংলা অংশ"}]
     }
   ]
 }
@@ -221,7 +224,23 @@ $payloadJson
       }
 
       final parsed = _parseGeminiTranslation(resp.body, chunk);
-      results.addAll(parsed);
+      final parsedById = {for (final p in parsed) p.id: p};
+      for (final sent in chunk) {
+        final found = parsedById[sent.segmentId];
+        if (found != null) {
+          results.add(found);
+        } else {
+          // Fill any sentence Gemini omitted so alignment never shifts
+          try {
+            final fallbackBn = await _googleTranslateRaw(
+              sent.text.replaceAll('\n', ' ').trim(),
+            );
+            results.add(
+              SentenceTranslationInput(id: sent.segmentId, bnText: fallbackBn),
+            );
+          } catch (_) {}
+        }
+      }
       done += chunk.length;
       onProgress?.call(done, sentences.length);
     }
@@ -553,40 +572,111 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
     return out;
   }
 
+  static String extractGeminiText(String respBody) {
+    final data = jsonDecode(respBody);
+    final parts = data['candidates']?[0]?['content']?['parts'];
+    if (parts is! List || parts.isEmpty) return '';
+
+    final regularTexts = <String>[];
+    final allTexts = <String>[];
+    for (final part in parts) {
+      if (part is! Map) continue;
+      final txt = part['text']?.toString() ?? '';
+      if (txt.isEmpty) continue;
+      allTexts.add(txt);
+      if (part['thought'] != true) {
+        regularTexts.add(txt);
+      }
+    }
+    return (regularTexts.isNotEmpty ? regularTexts : allTexts).join('\n');
+  }
+
   List<SentenceTranslationInput> _parseGeminiTranslation(
     String respBody,
     List<SourceSentence> chunk,
   ) {
-    final data = jsonDecode(respBody);
-    final rawText = data['candidates']?[0]?['content']?['parts']?[0]?['text']
-            ?.toString() ??
-        '';
-    return _parseSentenceJson(rawText, chunk);
+    final rawText = extractGeminiText(respBody);
+    return parseSentenceJson(rawText, chunk);
   }
 
   List<SentenceTranslationInput> _parseSentenceJson(
     String rawText,
     List<SourceSentence> chunk,
+  ) =>
+      parseSentenceJson(rawText, chunk);
+
+  static List<SentenceTranslationInput> parseSentenceJson(
+    String rawText,
+    List<SourceSentence> chunk,
   ) {
-    final jsonStr = _extractJsonObject(rawText);
+    final jsonStr = _extractJsonPayload(rawText);
     try {
       final decoded = jsonDecode(jsonStr);
-      final list = decoded['sentences'] as List<dynamic>? ?? const [];
+      final List<dynamic> list;
+      if (decoded is Map<String, dynamic>) {
+        final rawList = decoded['sentences'] ??
+            decoded['translations'] ??
+            decoded['items'] ??
+            decoded['results'];
+        list = rawList is List ? rawList : const [];
+      } else if (decoded is List) {
+        list = decoded;
+      } else {
+        list = const [];
+      }
+
+      final chunkIds = {for (final s in chunk) s.segmentId};
+      final assignedIds = <int>{};
       final out = <SentenceTranslationInput>[];
+
       for (var i = 0; i < list.length; i++) {
         final item = list[i];
-        if (item is! Map<String, dynamic>) continue;
-        final id = (item['id'] as num?)?.toInt() ??
-            (i < chunk.length ? chunk[i].segmentId : i + 1);
-        final bn = item['bn_text']?.toString().trim() ?? '';
-        final pairs = (item['alignments'] as List<dynamic>? ?? const [])
-            .whereType<Map<String, dynamic>>()
-            .map(AlignmentPair.fromJson)
+        if (item is! Map) continue;
+        final itemMap = item.cast<String, dynamic>();
+
+        final rawId = int.tryParse(itemMap['id']?.toString().trim() ?? '');
+        int? resolvedId;
+        if (rawId != null &&
+            chunkIds.contains(rawId) &&
+            !assignedIds.contains(rawId)) {
+          resolvedId = rawId;
+        } else if (i < chunk.length &&
+            !assignedIds.contains(chunk[i].segmentId)) {
+          resolvedId = chunk[i].segmentId;
+        } else {
+          for (final s in chunk) {
+            if (!assignedIds.contains(s.segmentId)) {
+              resolvedId = s.segmentId;
+              break;
+            }
+          }
+        }
+        if (resolvedId == null) continue;
+        assignedIds.add(resolvedId);
+
+        final bn = (itemMap['bn_text'] ??
+                    itemMap['bn'] ??
+                    itemMap['bangla'] ??
+                    itemMap['translation'])
+                ?.toString()
+                .trim() ??
+            '';
+        final rawPairs = (itemMap['alignments'] ??
+                itemMap['pairs'] ??
+                itemMap['phrase_alignments']) as List<dynamic>? ??
+            const [];
+        final pairs = rawPairs
+            .whereType<Map>()
+            .map((m) => AlignmentPair.fromJson(m.cast<String, dynamic>()))
             .where((p) => p.enPhrase.isNotEmpty && p.bnPhrase.isNotEmpty)
             .toList();
         if (bn.isNotEmpty) {
           out.add(
-            SentenceTranslationInput(id: id, bnText: bn, alignments: pairs),
+            SentenceTranslationInput(
+              id: resolvedId,
+              bnText: bn,
+              alignments: pairs,
+            ),
           );
         }
       }
@@ -646,7 +736,7 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
     );
   }
 
-  String _extractJsonObject(String raw) {
+  static String _extractJsonPayload(String raw) {
     var trimmed = raw.trim();
     if (trimmed.startsWith('```')) {
       trimmed = trimmed
@@ -654,13 +744,22 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
           .replaceFirst(RegExp(r'```\s*$'), '')
           .trim();
     }
-    final first = trimmed.indexOf('{');
-    final last = trimmed.lastIndexOf('}');
-    if (first >= 0 && last > first) {
-      return trimmed.substring(first, last + 1);
+    final firstObj = trimmed.indexOf('{');
+    final firstArr = trimmed.indexOf('[');
+    if (firstArr >= 0 && (firstObj < 0 || firstArr < firstObj)) {
+      final lastArr = trimmed.lastIndexOf(']');
+      if (lastArr > firstArr) {
+        return trimmed.substring(firstArr, lastArr + 1);
+      }
+    }
+    final lastObj = trimmed.lastIndexOf('}');
+    if (firstObj >= 0 && lastObj > firstObj) {
+      return trimmed.substring(firstObj, lastObj + 1);
     }
     return trimmed;
   }
+
+  String _extractJsonObject(String raw) => _extractJsonPayload(raw);
 
   String _extractHttpError(String body, int code) {
     try {

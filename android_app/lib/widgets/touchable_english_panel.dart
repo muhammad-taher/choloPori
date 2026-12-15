@@ -43,6 +43,15 @@ class _TouchableEnglishPanelState extends State<TouchableEnglishPanel> {
   final GlobalKey _richTextKey = GlobalKey();
   final ScrollController _scrollController = ScrollController();
 
+  TextSpan? _cachedSpan;
+  String? _cachedText;
+  int? _cachedHlStart;
+  int? _cachedHlEnd;
+  List<(int, int)>? _cachedMatches;
+  int? _cachedMatchesLen;
+  int? _cachedActiveIdx;
+  String? _cachedStyleSig;
+
   @override
   void dispose() {
     _scrollController.dispose();
@@ -63,86 +72,112 @@ class _TouchableEnglishPanelState extends State<TouchableEnglishPanel> {
 
   TextSpan _buildHighlightedSpan(TextStyle baseStyle) {
     final text = widget.sourceText;
+    final hlStart = widget.highlightedStart;
+    final hlEnd = widget.highlightedEnd;
+    final matches = widget.searchMatches;
+    final activeIdx = widget.activeSearchIdx;
+    final sig = widget.style.visualSignature;
+
+    if (_cachedSpan != null &&
+        _cachedText == text &&
+        _cachedHlStart == hlStart &&
+        _cachedHlEnd == hlEnd &&
+        identical(_cachedMatches, matches) &&
+        _cachedMatchesLen == matches.length &&
+        _cachedActiveIdx == activeIdx &&
+        _cachedStyleSig == sig) {
+      return _cachedSpan!;
+    }
+
+    final TextSpan built;
     if (text.isEmpty) {
-      return TextSpan(
+      built = TextSpan(
         text:
             'Paste, type, or scan an English article here.\n\nTurn Read Mode ON and just touch any word to see its matching Bangla phrase & Word Details.',
         style: baseStyle.copyWith(
           color: baseStyle.color?.withValues(alpha: 0.45),
         ),
       );
-    }
+    } else {
+      final hasWordHl =
+          hlStart != null && hlEnd != null && hlEnd > hlStart && hlStart >= 0 && hlEnd <= text.length;
 
-    final hlStart = widget.highlightedStart;
-    final hlEnd = widget.highlightedEnd;
-    final hasWordHl =
-        hlStart != null && hlEnd != null && hlEnd > hlStart && hlStart >= 0 && hlEnd <= text.length;
-
-    // Build boundary points from highlighted word + search matches
-    final boundaries = <int>{0, text.length};
-    if (hasWordHl) {
-      boundaries.add(hlStart);
-      boundaries.add(hlEnd);
-    }
-    for (final (s, e) in widget.searchMatches) {
-      if (s >= 0 && e <= text.length && e > s) {
-        boundaries.add(s);
-        boundaries.add(e);
+      // Build boundary points from highlighted word + search matches
+      final boundaries = <int>{0, text.length};
+      if (hasWordHl) {
+        boundaries.add(hlStart);
+        boundaries.add(hlEnd);
       }
-    }
-    final sorted = boundaries.toList()..sort();
+      for (final (s, e) in matches) {
+        if (s >= 0 && e <= text.length && e > s) {
+          boundaries.add(s);
+          boundaries.add(e);
+        }
+      }
+      final sorted = boundaries.toList()..sort();
 
-    final hlBg = parseHexColor(widget.style.highlightBgColor);
-    final hlFg = parseHexColor(widget.style.highlightTextColor);
-    final spans = <InlineSpan>[];
+      final hlBg = parseHexColor(widget.style.highlightBgColor);
+      final hlFg = parseHexColor(widget.style.highlightTextColor);
+      final spans = <InlineSpan>[];
 
-    for (var i = 0; i < sorted.length - 1; i++) {
-      final a = sorted[i];
-      final b = sorted[i + 1];
-      if (b <= a) continue;
-      final slice = text.substring(a, b);
-      final inWordHl = hasWordHl && a >= hlStart && b <= hlEnd;
+      for (var i = 0; i < sorted.length - 1; i++) {
+        final a = sorted[i];
+        final b = sorted[i + 1];
+        if (b <= a) continue;
+        final slice = text.substring(a, b);
+        final inWordHl = hasWordHl && a >= hlStart && b <= hlEnd;
 
-      var inSearch = false;
-      var isActiveSearch = false;
-      for (var k = 0; k < widget.searchMatches.length; k++) {
-        final (ms, me) = widget.searchMatches[k];
-        if (a >= ms && b <= me) {
-          inSearch = true;
-          if (k == widget.activeSearchIdx) isActiveSearch = true;
-          break;
+        var inSearch = false;
+        var isActiveSearch = false;
+        for (var k = 0; k < matches.length; k++) {
+          final (ms, me) = matches[k];
+          if (a >= ms && b <= me) {
+            inSearch = true;
+            if (k == activeIdx) isActiveSearch = true;
+            break;
+          }
+        }
+
+        if (inWordHl) {
+          spans.add(
+            TextSpan(
+              text: slice,
+              style: baseStyle.copyWith(
+                backgroundColor: hlBg,
+                color: hlFg,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          );
+        } else if (inSearch) {
+          spans.add(
+            TextSpan(
+              text: slice,
+              style: baseStyle.copyWith(
+                backgroundColor: isActiveSearch
+                    ? const Color(0xFFFB923C)
+                    : const Color(0xFFFDE68A),
+                color: const Color(0xFF111827),
+              ),
+            ),
+          );
+        } else {
+          spans.add(TextSpan(text: slice, style: baseStyle));
         }
       }
 
-      if (inWordHl) {
-        spans.add(
-          TextSpan(
-            text: slice,
-            style: baseStyle.copyWith(
-              backgroundColor: hlBg,
-              color: hlFg,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-        );
-      } else if (inSearch) {
-        spans.add(
-          TextSpan(
-            text: slice,
-            style: baseStyle.copyWith(
-              backgroundColor: isActiveSearch
-                  ? const Color(0xFFFB923C)
-                  : const Color(0xFFFDE68A),
-              color: const Color(0xFF111827),
-            ),
-          ),
-        );
-      } else {
-        spans.add(TextSpan(text: slice, style: baseStyle));
-      }
+      built = TextSpan(children: spans);
     }
 
-    return TextSpan(children: spans);
+    _cachedSpan = built;
+    _cachedText = text;
+    _cachedHlStart = hlStart;
+    _cachedHlEnd = hlEnd;
+    _cachedMatches = matches;
+    _cachedMatchesLen = matches.length;
+    _cachedActiveIdx = activeIdx;
+    _cachedStyleSig = sig;
+    return built;
   }
 
   @override
