@@ -17,6 +17,19 @@ PERMISSIONS = [
     ("android.permission.READ_EXTERNAL_STORAGE", "32"),
 ]
 
+PROGUARD_RULES = """# Google ML Kit Text Recognition (Latin script bundled; ignore optional scripts)
+-keep class com.google.mlkit.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.mlkit.vision.text.chinese.**
+-dontwarn com.google.mlkit.vision.text.devanagari.**
+-dontwarn com.google.mlkit.vision.text.japanese.**
+-dontwarn com.google.mlkit.vision.text.korean.**
+
+# Flutter engine & plugins
+-keep class io.flutter.plugin.** { *; }
+-keep class io.flutter.embedding.** { *; }
+"""
+
 
 def patch_manifest(manifest_path: Path) -> None:
     tree = ET.parse(manifest_path)
@@ -89,7 +102,35 @@ def patch_gradle(app_dir: Path) -> None:
             "compileSdkVersion 35",
             updated,
         )
+        if "proguard-rules.pro" not in updated:
+            if rel.endswith(".kts"):
+                proguard_block = (
+                    "\n            isMinifyEnabled = true"
+                    "\n            isShrinkResources = true"
+                    "\n            proguardFiles("
+                    '\n                getDefaultProguardFile("proguard-android-optimize.txt"),'
+                    '\n                "proguard-rules.pro",'
+                    "\n            )"
+                )
+            else:
+                proguard_block = (
+                    "\n            minifyEnabled true"
+                    "\n            shrinkResources true"
+                    "\n            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'"
+                )
+            updated = re.sub(
+                r"(buildTypes\s*\{\s*[\s\S]*?release\s*\{)",
+                lambda m, block=proguard_block: m.group(1) + block,
+                updated,
+                count=1,
+            )
         p.write_text(updated, encoding="utf-8")
+
+
+def write_proguard_rules(app_dir: Path) -> None:
+    proguard_path = app_dir / "android" / "app" / "proguard-rules.pro"
+    if proguard_path.parent.is_dir():
+        proguard_path.write_text(PROGUARD_RULES, encoding="utf-8")
 
 
 def cleanup_template_test(app_dir: Path) -> None:
@@ -107,8 +148,9 @@ def main() -> None:
         raise FileNotFoundError(f"Missing {manifest}; run 'flutter create --platforms=android .' first.")
     patch_manifest(manifest)
     patch_gradle(root)
+    write_proguard_rules(root)
     cleanup_template_test(root)
-    print("Configured AndroidManifest.xml and Gradle minSdk=21, compileSdk=35 successfully.")
+    print("Configured AndroidManifest.xml, ProGuard rules, and Gradle minSdk=21, compileSdk=35 successfully.")
 
 
 if __name__ == "__main__":
