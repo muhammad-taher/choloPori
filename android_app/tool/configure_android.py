@@ -28,6 +28,11 @@ PROGUARD_RULES = """# Google ML Kit Text Recognition (Latin script bundled; igno
 # Flutter engine & plugins
 -keep class io.flutter.plugin.** { *; }
 -keep class io.flutter.embedding.** { *; }
+
+# Flutter deferred components optional Play Core references
+-dontwarn com.google.android.play.core.**
+-dontwarn javax.annotation.**
+-dontwarn com.google.errorprone.**
 """
 
 
