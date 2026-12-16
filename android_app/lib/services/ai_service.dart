@@ -162,7 +162,7 @@ class UnifiedAiService {
     }
 
     final results = <SentenceTranslationInput>[];
-    const batchSize = 10;
+    const batchSize = 8;
     var done = 0;
 
     for (var i = 0; i < sentences.length; i += batchSize) {
@@ -175,20 +175,13 @@ class UnifiedAiService {
       );
       final exampleId = chunk.first.segmentId;
       final prompt = '''
-Translate EVERY input English sentence below into natural, standard Bangla (প্রমিত বাংলা) with Bangla dari (।) where appropriate.
+Translate EVERY input English sentence below into natural, standard Bangla (প্রমিত বাংলা) with Bangla dari (।) at sentence ends.
 CRITICAL RULES:
-1. Preserve the EXACT "id" integer from each input sentence without renumbering or skipping any sentence.
-2. Inside "alignments", pair exact English phrases copied verbatim from the input sentence with exact Bangla phrases copied verbatim from your "bn_text".
+1. Preserve the EXACT "id" integer from every input sentence without skipping, merging, or renumbering.
+2. Output ONE entry per input sentence in exact input order.
 3. Return strict JSON ONLY in this shape:
-{
-  "sentences": [
-    {
-      "id": $exampleId,
-      "bn_text": "বাংলা অনুবাদ।",
-      "alignments": [{"en_phrase": "exact English phrase", "bn_phrase": "বাংলা অংশ"}]
-    }
-  ]
-}
+{"sentences": [{"id": $exampleId, "bn_text": "বাংলা অনুবাদ।"}]}
+
 Input sentences:
 $payloadJson
 ''';
@@ -223,24 +216,13 @@ $payloadJson
         throw AiServiceException('Gemini error: $safeMsg');
       }
 
-      final parsed = _parseGeminiTranslation(resp.body, chunk);
-      final parsedById = {for (final p in parsed) p.id: p};
-      for (final sent in chunk) {
-        final found = parsedById[sent.segmentId];
-        if (found != null) {
-          results.add(found);
-        } else {
-          // Fill any sentence Gemini omitted so alignment never shifts
-          try {
-            final fallbackBn = await _googleTranslateRaw(
-              sent.text.replaceAll('\n', ' ').trim(),
-            );
-            results.add(
-              SentenceTranslationInput(id: sent.segmentId, bnText: fallbackBn),
-            );
-          } catch (_) {}
-        }
+      List<SentenceTranslationInput> parsed;
+      try {
+        parsed = _parseGeminiTranslation(resp.body, chunk);
+      } catch (_) {
+        parsed = const [];
       }
+      await _reconcileBatchOrFallback(chunk, parsed, results);
       done += chunk.length;
       onProgress?.call(done, sentences.length);
     }
@@ -251,6 +233,29 @@ $payloadJson
       translatedSentences: results,
       modelUsed: 'Gemini ($modelName)',
     );
+  }
+
+  Future<void> _reconcileBatchOrFallback(
+    List<SourceSentence> chunk,
+    List<SentenceTranslationInput> parsed,
+    List<SentenceTranslationInput> outResults,
+  ) async {
+    final parsedById = {for (final p in parsed) p.id: p};
+    for (final sent in chunk) {
+      final found = parsedById[sent.segmentId];
+      if (found != null && found.bnText.trim().isNotEmpty) {
+        outResults.add(found);
+      } else {
+        try {
+          final fallbackBn = await _googleTranslateRaw(
+            sent.text.replaceAll('\n', ' ').trim(),
+          );
+          outResults.add(
+            SentenceTranslationInput(id: sent.segmentId, bnText: fallbackBn),
+          );
+        } catch (_) {}
+      }
+    }
   }
 
   Future<TranslationDocument> _translateWithCloudflare({
@@ -313,10 +318,13 @@ $payloadJson
         final payloadJson = jsonEncode(
           chunk.map((s) => {'id': s.segmentId, 'text': s.text}).toList(),
         );
+        final exampleId = chunk.first.segmentId;
         final prompt = '''
-Translate each English sentence into natural standard Bangla and return JSON ONLY:
-{"sentences": [{"id": 1, "bn_text": "...", "alignments": [{"en_phrase": "...", "bn_phrase": "..."}]}]}
-Input:
+Translate EVERY input English sentence below into natural standard Bangla (প্রমিত বাংলা) with Bangla dari (।).
+Keep exact "id" integers from the input without skipping or merging sentences. Return strict JSON ONLY:
+{"sentences": [{"id": $exampleId, "bn_text": "বাংলা অনুবাদ।"}]}
+
+Input sentences:
 $payloadJson
 ''';
         final uri = Uri.https(
@@ -335,12 +343,12 @@ $payloadJson
                   {
                     'role': 'system',
                     'content':
-                        'You are an expert English-to-Bangla translator. Output valid JSON only.',
+                        'You are an expert English-to-Bangla translator. Output valid JSON only with no markdown or extra commentary.',
                   },
                   {'role': 'user', 'content': prompt},
                 ],
                 'temperature': 0.2,
-                'max_tokens': 2048,
+                'max_tokens': 4096,
               }),
             )
             .timeout(const Duration(seconds: 45));
@@ -351,8 +359,14 @@ $payloadJson
           );
         }
         final body = jsonDecode(resp.body);
-        final rawContent = body['result']?['response']?.toString() ?? '';
-        results.addAll(_parseSentenceJson(rawContent, chunk));
+        final rawContent = extractCloudflareText(body);
+        List<SentenceTranslationInput> parsed;
+        try {
+          parsed = _parseSentenceJson(rawContent, chunk);
+        } catch (_) {
+          parsed = const [];
+        }
+        await _reconcileBatchOrFallback(chunk, parsed, results);
       }
 
       done += chunk.length;
@@ -428,11 +442,7 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
           )
           .timeout(const Duration(seconds: 35));
       if (resp.statusCode == 200) {
-        final json = jsonDecode(resp.body);
-        final rawText = json['candidates']?[0]?['content']?['parts']?[0]
-                    ?['text']
-                ?.toString() ??
-            '';
+        final rawText = extractGeminiText(resp.body);
         return _parseEasyBanglaJson(
           rawText,
           cleanSel,
@@ -468,7 +478,7 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
           .timeout(const Duration(seconds: 35));
       if (resp.statusCode == 200) {
         final json = jsonDecode(resp.body);
-        final rawText = json['result']?['response']?.toString() ?? '';
+        final rawText = extractCloudflareText(json);
         return _parseEasyBanglaJson(rawText, cleanSel, 'Cloudflare ($cfModel)');
       }
     }
@@ -605,11 +615,60 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
   ) =>
       parseSentenceJson(rawText, chunk);
 
+  static String extractCloudflareText(dynamic decodedBody) {
+    if (decodedBody is String) return decodedBody;
+    if (decodedBody is! Map) return '';
+
+    dynamic payload = decodedBody['result'] ?? decodedBody;
+    if (payload is String) return payload;
+    if (payload is Map && payload.containsKey('response')) {
+      final r = payload['response'];
+      if (r is String && r.trim().isNotEmpty) return r;
+      if (r is Map || r is List) return jsonEncode(r);
+    }
+
+    final choices = (payload is Map ? payload['choices'] : null) ??
+        decodedBody['choices'];
+    if (choices is List && choices.isNotEmpty) {
+      final first = choices.first;
+      if (first is Map) {
+        final msgContent = first['message'] is Map
+            ? (first['message'] as Map)['content']
+            : first['text'];
+        if (msgContent is String && msgContent.trim().isNotEmpty) {
+          return msgContent;
+        }
+        if (msgContent is List) {
+          final joined = msgContent
+              .map((part) =>
+                  part is Map ? (part['text']?.toString() ?? '') : part.toString())
+              .join('\n')
+              .trim();
+          if (joined.isNotEmpty) return joined;
+        }
+        if (msgContent is Map) return jsonEncode(msgContent);
+      }
+    }
+
+    if (payload is Map) {
+      for (final k in const ['translated_text', 'text', 'output_text']) {
+        final v = payload[k];
+        if (v is String && v.trim().isNotEmpty) return v;
+      }
+    }
+    return '';
+  }
+
+  static String _normalizeBnPunct(String text) =>
+      text.replaceAll('。', '।').trim();
+
   static List<SentenceTranslationInput> parseSentenceJson(
     String rawText,
     List<SourceSentence> chunk,
   ) {
     final jsonStr = _extractJsonPayload(rawText);
+    final chunkIds = {for (final s in chunk) s.segmentId};
+
     try {
       final decoded = jsonDecode(jsonStr);
       final List<dynamic> list;
@@ -617,7 +676,8 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
         final rawList = decoded['sentences'] ??
             decoded['translations'] ??
             decoded['items'] ??
-            decoded['results'];
+            decoded['results'] ??
+            decoded['data'];
         list = rawList is List ? rawList : const [];
       } else if (decoded is List) {
         list = decoded;
@@ -625,7 +685,6 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
         list = const [];
       }
 
-      final chunkIds = {for (final s in chunk) s.segmentId};
       final assignedIds = <int>{};
       final out = <SentenceTranslationInput>[];
 
@@ -654,13 +713,16 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
         if (resolvedId == null) continue;
         assignedIds.add(resolvedId);
 
-        final bn = (itemMap['bn_text'] ??
-                    itemMap['bn'] ??
-                    itemMap['bangla'] ??
-                    itemMap['translation'])
-                ?.toString()
-                .trim() ??
-            '';
+        final bn = _normalizeBnPunct(
+          (itemMap['bn_text'] ??
+                      itemMap['bn'] ??
+                      itemMap['bangla'] ??
+                      itemMap['translation'] ??
+                      itemMap['translated_text'] ??
+                      itemMap['target'])
+                  ?.toString() ??
+              '',
+        );
         final rawPairs = (itemMap['alignments'] ??
                 itemMap['pairs'] ??
                 itemMap['phrase_alignments']) as List<dynamic>? ??
@@ -683,8 +745,57 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
       if (out.isNotEmpty) return out;
     } catch (_) {}
 
-    final cleanFallback = rawText.trim();
-    if (chunk.length == 1 && cleanFallback.isNotEmpty) {
+    // Salvage complete sentence objects from truncated JSON responses (e.g. token limit)
+    final salvagedJson = _salvageTruncatedSentenceJson(jsonStr, chunk, chunkIds);
+    if (salvagedJson.isNotEmpty) return salvagedJson;
+
+    // Fallback: parse numbered plain-text lines (e.g. "1. ..." / "1) ...") or exact line count
+    final cleanedLines = _stripReasoningAndFences(rawText)
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty && !l.startsWith('{') && !l.startsWith('['))
+        .toList();
+    if (cleanedLines.isNotEmpty) {
+      final numbered = <SentenceTranslationInput>[];
+      final numberedRe = RegExp(r'^\[?(\d+)\]?[.):\-]\s+(.+)$');
+      final usedIds = <int>{};
+      for (var i = 0; i < cleanedLines.length; i++) {
+        final m = numberedRe.firstMatch(cleanedLines[i]);
+        if (m == null) continue;
+        final rawId = int.tryParse(m.group(1) ?? '');
+        int? resolvedId;
+        if (rawId != null &&
+            chunkIds.contains(rawId) &&
+            !usedIds.contains(rawId)) {
+          resolvedId = rawId;
+        } else if (i < chunk.length && !usedIds.contains(chunk[i].segmentId)) {
+          resolvedId = chunk[i].segmentId;
+        }
+        if (resolvedId == null) continue;
+        usedIds.add(resolvedId);
+        final txt = _normalizeBnPunct(m.group(2) ?? '');
+        if (txt.isNotEmpty) {
+          numbered.add(SentenceTranslationInput(id: resolvedId, bnText: txt));
+        }
+      }
+      if (numbered.isNotEmpty) return numbered;
+
+      if (cleanedLines.length == chunk.length &&
+          !cleanedLines.any((l) => l.contains('"bn_text"'))) {
+        return [
+          for (var i = 0; i < chunk.length; i++)
+            SentenceTranslationInput(
+              id: chunk[i].segmentId,
+              bnText: _normalizeBnPunct(cleanedLines[i]),
+            ),
+        ];
+      }
+    }
+
+    final cleanFallback = _normalizeBnPunct(_stripReasoningAndFences(rawText));
+    if (chunk.length == 1 &&
+        cleanFallback.isNotEmpty &&
+        !cleanFallback.startsWith('{')) {
       return [
         SentenceTranslationInput(
           id: chunk.first.segmentId,
@@ -695,6 +806,68 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
     throw const AiServiceException(
       'AI response was not structured translation JSON.',
     );
+  }
+
+  static List<SentenceTranslationInput> _salvageTruncatedSentenceJson(
+    String raw,
+    List<SourceSentence> chunk,
+    Set<int> chunkIds,
+  ) {
+    final pat = RegExp(
+      r'\{[^{}]*?"id"\s*:\s*"?(\d+)"?[^{}]*?"(?:bn_text|bn|bangla|translation|translated_text|target)"\s*:\s*"((?:\\.|[^"\\])*)"',
+      multiLine: true,
+    );
+    final assignedIds = <int>{};
+    final out = <SentenceTranslationInput>[];
+    var idx = 0;
+    for (final m in pat.allMatches(raw)) {
+      final rawId = int.tryParse(m.group(1) ?? '');
+      int? resolvedId;
+      if (rawId != null &&
+          chunkIds.contains(rawId) &&
+          !assignedIds.contains(rawId)) {
+        resolvedId = rawId;
+      } else if (idx < chunk.length &&
+          !assignedIds.contains(chunk[idx].segmentId)) {
+        resolvedId = chunk[idx].segmentId;
+      }
+      idx++;
+      if (resolvedId == null) continue;
+      assignedIds.add(resolvedId);
+
+      var val = m.group(2) ?? '';
+      try {
+        val = jsonDecode('"$val"').toString();
+      } catch (_) {}
+      val = _normalizeBnPunct(val);
+      if (val.isNotEmpty) {
+        out.add(SentenceTranslationInput(id: resolvedId, bnText: val));
+      }
+    }
+    return out;
+  }
+
+  static String _stripReasoningAndFences(String raw) {
+    var trimmed = raw
+        .replaceAll(RegExp(r'<think>[\s\S]*?</think>', caseSensitive: false), '')
+        .trim();
+    if (trimmed.toLowerCase().startsWith('<think>')) {
+      final firstJson = trimmed.indexOf(RegExp(r'[\{\[]'));
+      if (firstJson > 0) {
+        trimmed = trimmed.substring(firstJson).trim();
+      }
+    }
+    final fenceRe = RegExp(r'```(?:json)?\s*([\s\S]*?)```', caseSensitive: false);
+    final fenceMatch = fenceRe.firstMatch(trimmed);
+    if (fenceMatch != null) {
+      trimmed = (fenceMatch.group(1) ?? '').trim();
+    } else if (trimmed.startsWith('```')) {
+      trimmed = trimmed
+          .replaceFirst(RegExp(r'^```[a-zA-Z]*\s*'), '')
+          .replaceFirst(RegExp(r'```\s*$'), '')
+          .trim();
+    }
+    return trimmed;
   }
 
   EasyBanglaExplanation _parseEasyBanglaJson(
@@ -737,13 +910,7 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
   }
 
   static String _extractJsonPayload(String raw) {
-    var trimmed = raw.trim();
-    if (trimmed.startsWith('```')) {
-      trimmed = trimmed
-          .replaceFirst(RegExp(r'^```[a-zA-Z]*\s*'), '')
-          .replaceFirst(RegExp(r'```\s*$'), '')
-          .trim();
-    }
+    final trimmed = _stripReasoningAndFences(raw);
     final firstObj = trimmed.indexOf('{');
     final firstArr = trimmed.indexOf('[');
     if (firstArr >= 0 && (firstObj < 0 || firstArr < firstObj)) {
@@ -751,10 +918,14 @@ JSON ছাড়া অন্য কোনো লেখা দেবে না:
       if (lastArr > firstArr) {
         return trimmed.substring(firstArr, lastArr + 1);
       }
+      return trimmed.substring(firstArr);
     }
     final lastObj = trimmed.lastIndexOf('}');
     if (firstObj >= 0 && lastObj > firstObj) {
       return trimmed.substring(firstObj, lastObj + 1);
+    }
+    if (firstObj >= 0) {
+      return trimmed.substring(firstObj);
     }
     return trimmed;
   }

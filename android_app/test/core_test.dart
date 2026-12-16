@@ -186,16 +186,15 @@ void main() {
     }
 
     await tester.pumpWidget(buildBangla(null, null, 0));
-    final initialPixels =
-        tester.state<ScrollableState>(find.byType(Scrollable)).position.pixels;
-    expect(initialPixels, equals(0.0));
+    final scrollCtrl = tester
+        .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+        .controller!;
+    expect(scrollCtrl.offset, equals(0.0));
 
     await tester.pumpWidget(buildBangla(hlStart, hlEnd, 1));
     await tester.pumpAndSettle();
 
-    final scrolledPixels =
-        tester.state<ScrollableState>(find.byType(Scrollable)).position.pixels;
-    expect(scrolledPixels, greaterThan(50.0));
+    expect(scrollCtrl.offset, greaterThan(50.0));
   });
 
   test('Gemini multi-part thoughts and batch-2 ID renumbering align accurately', () {
@@ -306,5 +305,78 @@ void main() {
     expect(decoded.portraitBnRatio, closeTo(0.25, 0.001));
     expect(decoded.wideEnRatio, closeTo(0.60, 0.001));
     expect(decoded.wideBnRatio, closeTo(0.50, 0.001));
+  });
+
+  test('Cloudflare OpenAI choices, decoded Map, think blocks, and truncated JSON salvage', () {
+    final openAiResp = {
+      'result': {
+        'choices': [
+          {
+            'message': {
+              'content':
+                  '<think>translating carefully</think>\n{"sentences": [{"id": 1, "bn_text": "প্রথম বাক্য।"}, {"id": 2, "bn_text": "দ্বিতীয় বাক্য।"}]}',
+            },
+          },
+        ],
+      },
+    };
+    final extractedOpenAi = UnifiedAiService.extractCloudflareText(openAiResp);
+    const twoChunk = [
+      SourceSentence(
+        segmentId: 1,
+        paragraphIndex: 0,
+        sentenceIndex: 0,
+        text: 'First sentence.',
+        start: 0,
+        end: 15,
+        trailingSeparator: ' ',
+      ),
+      SourceSentence(
+        segmentId: 2,
+        paragraphIndex: 0,
+        sentenceIndex: 1,
+        text: 'Second sentence.',
+        start: 16,
+        end: 32,
+        trailingSeparator: '',
+      ),
+    ];
+    final parsedOpenAi =
+        UnifiedAiService.parseSentenceJson(extractedOpenAi, twoChunk);
+    expect(parsedOpenAi.length, 2);
+    expect(parsedOpenAi[0].bnText, 'প্রথম বাক্য।');
+    expect(parsedOpenAi[1].bnText, 'দ্বিতীয় বাক্য।');
+
+    final mapResp = {
+      'result': {
+        'response': {
+          'sentences': [
+            {'id': 1, 'bn_text': 'মানচিত্র উত্তর।'},
+            {'id': 2, 'bn_text': 'দ্বিতীয় উত্তর।'},
+          ],
+        },
+      },
+    };
+    final parsedMap = UnifiedAiService.parseSentenceJson(
+      UnifiedAiService.extractCloudflareText(mapResp),
+      twoChunk,
+    );
+    expect(parsedMap.length, 2);
+    expect(parsedMap[0].bnText, 'মানচিত্র উত্তর।');
+
+    // Truncated JSON + CJK period normalization
+    const truncated =
+        '{"sentences": [{"id": 1, "bn_text": "সম্পূর্ণ অংশ।"}, {"id": 2, "bn_text": "অসম্পূর্ণ';
+    final salvaged = UnifiedAiService.parseSentenceJson(truncated, twoChunk);
+    expect(salvaged.length, 1);
+    expect(salvaged[0].id, 1);
+    expect(salvaged[0].bnText, 'সম্পূর্ণ অংশ।');
+
+    // Numbered plain-text fallback + CJK period -> dari
+    const numbered = '1. এটি প্রথম বাক্য。\n2. এটি দ্বিতীয় বাক্য।';
+    final fromNumbered = UnifiedAiService.parseSentenceJson(numbered, twoChunk);
+    expect(fromNumbered.length, 2);
+    expect(fromNumbered[0].bnText, 'এটি প্রথম বাক্য।');
+    expect(fromNumbered[1].bnText, 'এটি দ্বিতীয় বাক্য।');
   });
 }

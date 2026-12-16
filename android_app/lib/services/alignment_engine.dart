@@ -390,11 +390,12 @@ TranslationDocument buildAlignedDocument({
 
     var bnText = '';
     var pairs = <AlignmentPair>[];
-    if (item != null) {
+    if (item != null && item.bnText.trim().isNotEmpty) {
       bnText = item.bnText.trim();
       pairs = item.alignments;
     } else {
-      warnings.add('Missing translation for sentence ${src.segmentId}');
+      bnText = src.text;
+      warnings.add('Missing translation for sentence ${src.segmentId}; kept source text.');
     }
 
     final bnStart = bnCursor;
@@ -610,7 +611,7 @@ class AlignmentLookupIndex {
             bestSpan = (bs, be);
           }
         }
-        if (bestScore >= 0.72) {
+        if (bestScore >= 0.68) {
           final bsAbs = seg.bnStart + bestSpan.$1;
           final beAbs = seg.bnStart + bestSpan.$2;
           return AlignmentLookupMatch(
