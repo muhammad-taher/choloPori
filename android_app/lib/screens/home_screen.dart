@@ -63,6 +63,7 @@ class _HomeScreenState extends State<HomeScreen> {
   int? _enHighlightEnd;
   int? _bnHighlightStart;
   int? _bnHighlightEnd;
+  int _highlightNonce = 0;
   bool _bnSentenceFallback = false;
 
   WordLookupResult? _detailsResult;
@@ -341,6 +342,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     setState(() {
+      _highlightNonce++;
       _enHighlightStart = wStart;
       _enHighlightEnd = wEnd;
       _bnHighlightStart = bnStart;
@@ -1067,7 +1069,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             Expanded(
               child: Padding(
-                padding: const EdgeInsets.all(8),
+                padding: const EdgeInsets.all(6),
                 child: RotatedBox(
                   quarterTurns: _settings.rotationTurns,
                   child: LayoutBuilder(
@@ -1106,6 +1108,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           translatedText: _currentDoc?.translatedText ?? '',
                           highlightedStart: _bnHighlightStart,
                           highlightedEnd: _bnHighlightEnd,
+                          highlightNonce: _highlightNonce,
                           isSentenceFallback: _bnSentenceFallback,
                           alignmentStatus: _alignmentBadge,
                           searchMatches: _searchTarget == 'bangla'

@@ -8,6 +8,7 @@ class BanglaPanel extends StatefulWidget {
   final String translatedText;
   final int? highlightedStart;
   final int? highlightedEnd;
+  final int highlightNonce;
   final bool isSentenceFallback;
   final String alignmentStatus;
   final List<(int, int)> searchMatches;
@@ -22,6 +23,7 @@ class BanglaPanel extends StatefulWidget {
     required this.translatedText,
     required this.highlightedStart,
     required this.highlightedEnd,
+    this.highlightNonce = 0,
     required this.isSentenceFallback,
     required this.alignmentStatus,
     required this.searchMatches,
@@ -48,6 +50,18 @@ class _BanglaPanelState extends State<BanglaPanel> {
   int? _cachedActiveIdx;
   String? _cachedStyleSig;
 
+  double _lastContentWidth = 0;
+  double _lastTopPadding = 12.0;
+  bool _scrollScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.highlightedStart != null) {
+      _scheduleScrollToHighlight();
+    }
+  }
+
   @override
   void dispose() {
     _scrollController.dispose();
@@ -57,24 +71,72 @@ class _BanglaPanelState extends State<BanglaPanel> {
   @override
   void didUpdateWidget(covariant BanglaPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.highlightedStart != oldWidget.highlightedStart &&
+    final hlChanged = widget.highlightedStart != oldWidget.highlightedStart ||
+        widget.highlightedEnd != oldWidget.highlightedEnd ||
+        widget.highlightNonce != oldWidget.highlightNonce;
+    if (hlChanged &&
         widget.highlightedStart != null &&
-        widget.translatedText.isNotEmpty &&
-        _scrollController.hasClients) {
-      final pos = _scrollController.position;
-      final maxExtent = pos.maxScrollExtent;
-      if (maxExtent > 0) {
-        final ratio = (widget.highlightedStart! / widget.translatedText.length)
-            .clamp(0.0, 1.0);
-        final target = (maxExtent * ratio - 40).clamp(0.0, maxExtent);
-        if ((target - pos.pixels).abs() >= pos.viewportDimension * 0.35) {
-          _scrollController.animateTo(
-            target,
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOut,
-          );
-        }
-      }
+        widget.translatedText.isNotEmpty) {
+      _scheduleScrollToHighlight();
+    }
+  }
+
+  void _scheduleScrollToHighlight() {
+    if (_scrollScheduled) return;
+    _scrollScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollScheduled = false;
+      _ensureHighlightVisible();
+    });
+  }
+
+  void _ensureHighlightVisible() {
+    if (!mounted || !_scrollController.hasClients || _lastContentWidth <= 0) {
+      return;
+    }
+    final text = widget.translatedText;
+    final rawStart = widget.highlightedStart;
+    if (text.isEmpty || rawStart == null) return;
+
+    final pos = _scrollController.position;
+    if (pos.maxScrollExtent <= 0) return;
+
+    final hlStart = rawStart.clamp(0, text.length);
+    final hlEnd = (widget.highlightedEnd ?? hlStart).clamp(hlStart, text.length);
+    final baseStyle = buildPanelTextStyle(widget.style);
+    final textAlign = mapTextAlign(widget.style.textAlignment);
+
+    final tp = TextPainter(
+      text: _buildBanglaSpan(baseStyle),
+      textAlign: textAlign,
+      textDirection: TextDirection.ltr,
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout(maxWidth: _lastContentWidth);
+
+    final startCaret = tp.getOffsetForCaret(
+      TextPosition(offset: hlStart),
+      Rect.zero,
+    );
+    final endCaret = tp.getOffsetForCaret(
+      TextPosition(offset: hlEnd),
+      Rect.zero,
+    );
+    final lineH = tp.preferredLineHeight;
+    tp.dispose();
+
+    final hlTop = _lastTopPadding + startCaret.dy;
+    final hlBottom = _lastTopPadding + endCaret.dy + lineH;
+    final viewTop = pos.pixels;
+    final viewBottom = viewTop + pos.viewportDimension;
+
+    if (hlTop < viewTop + 18 || hlBottom > viewBottom - 18) {
+      final target = (hlTop - pos.viewportDimension * 0.28)
+          .clamp(0.0, pos.maxScrollExtent);
+      _scrollController.animateTo(
+        target,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
     }
   }
 
@@ -211,82 +273,60 @@ class _BanglaPanelState extends State<BanglaPanel> {
       clipBehavior: Clip.antiAlias,
       child: Stack(
         children: [
-          Column(
-            children: [
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                decoration: BoxDecoration(
-                  color: chromeSurface,
-                  border: Border(bottom: BorderSide(color: border)),
-                ),
-                child: Row(
-                  children: [
-                    Text(
-                      'BANGLA TRANSLATION',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.8,
-                        color: muted,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        widget.alignmentStatus,
-                        textAlign: TextAlign.right,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 11, color: muted),
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    InkWell(
-                      onTap: widget.onCopy,
-                      borderRadius: BorderRadius.circular(6),
-                      child: Padding(
-                        padding: const EdgeInsets.all(5),
-                        child: Icon(Icons.copy_rounded, size: 17, color: muted),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Expanded(
-                child: Scrollbar(
+          LayoutBuilder(
+            builder: (ctx, constraints) {
+              final hPad = widget.style.marginHorizontal + widget.style.padding;
+              _lastContentWidth =
+                  (constraints.maxWidth - 2 * hPad).clamp(60.0, double.infinity);
+              _lastTopPadding = widget.style.padding;
+              return Scrollbar(
+                controller: _scrollController,
+                child: SingleChildScrollView(
                   controller: _scrollController,
-                  child: SingleChildScrollView(
-                    controller: _scrollController,
-                    padding: EdgeInsets.symmetric(
-                      horizontal:
-                          widget.style.marginHorizontal + widget.style.padding,
-                      vertical: widget.style.padding,
-                    ),
-                    child: SizedBox(
-                      width: double.infinity,
-                      child: SelectableText.rich(
-                        _buildBanglaSpan(baseStyle),
-                        textAlign: textAlign,
-                        onSelectionChanged: (selection, _) {
-                          final t = widget.translatedText;
-                          if (selection.start >= 0 &&
-                              selection.end > selection.start &&
-                              selection.end <= t.length) {
-                            final picked =
-                                t.substring(selection.start, selection.end).trim();
-                            if (picked != _selectedBangla) {
-                              setState(() => _selectedBangla = picked);
-                            }
-                          } else if (_selectedBangla.isNotEmpty) {
-                            setState(() => _selectedBangla = '');
+                  padding: EdgeInsets.symmetric(
+                    horizontal: hPad,
+                    vertical: widget.style.padding,
+                  ),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: SelectableText.rich(
+                      _buildBanglaSpan(baseStyle),
+                      textAlign: textAlign,
+                      onSelectionChanged: (selection, _) {
+                        final t = widget.translatedText;
+                        if (selection.start >= 0 &&
+                            selection.end > selection.start &&
+                            selection.end <= t.length) {
+                          final picked =
+                              t.substring(selection.start, selection.end).trim();
+                          if (picked != _selectedBangla) {
+                            setState(() => _selectedBangla = picked);
                           }
-                        },
-                      ),
+                        } else if (_selectedBangla.isNotEmpty) {
+                          setState(() => _selectedBangla = '');
+                        }
+                      },
                     ),
                   ),
                 ),
+              );
+            },
+          ),
+          Positioned(
+            top: 4,
+            right: 4,
+            child: Material(
+              color: chromeSurface.withValues(alpha: 0.78),
+              borderRadius: BorderRadius.circular(8),
+              child: InkWell(
+                onTap: widget.onCopy,
+                borderRadius: BorderRadius.circular(8),
+                child: Padding(
+                  padding: const EdgeInsets.all(5),
+                  child: Icon(Icons.copy_rounded, size: 15, color: muted),
+                ),
               ),
-            ],
+            ),
           ),
           if (_selectedBangla.isNotEmpty)
             Positioned(

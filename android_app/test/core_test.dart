@@ -139,15 +139,63 @@ void main() {
     }
 
     await tester.pumpWidget(buildHarness(360, 640));
-    expect(find.text('ENGLISH TEXT'), findsOneWidget);
-    expect(find.text('BANGLA TRANSLATION'), findsOneWidget);
-    expect(find.text('WORD DETAILS'), findsOneWidget);
+    expect(find.text('ENGLISH TEXT'), findsNothing);
+    expect(find.text('BANGLA TRANSLATION'), findsNothing);
+    expect(find.text('WORD DETAILS'), findsNothing);
     expect(find.text('Compound Noun'), findsOneWidget);
+    expect(find.textContaining('newspaper'), findsWidgets);
 
     await tester.pumpWidget(buildHarness(800, 480));
-    expect(find.text('ENGLISH TEXT'), findsOneWidget);
+    expect(find.text('ENGLISH TEXT'), findsNothing);
+    expect(find.text('Compound Noun'), findsOneWidget);
     expect(touchedOffset, isNull);
     ctrl.dispose();
+  });
+
+  testWidgets('BanglaPanel auto-scrolls to reveal highlighted off-screen text', (tester) async {
+    final settings = AppSettings();
+    final theme = kThemePresets[settings.themeName]!;
+    final longBangla =
+        '${List.filled(18, 'প্রথম অনুচ্ছেদে নানা ধরনের দীর্ঘ বর্ণনা ও সংবাদ বিশ্লেষণ রয়েছে।').join('\n\n')}\n\nশেষবাক্য এখানে দৃশ্যমান হবে।';
+    final hlStart = longBangla.indexOf('শেষবাক্য');
+    final hlEnd = longBangla.length;
+
+    Widget buildBangla(int? s, int? e, int nonce) {
+      return MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 300,
+            height: 150,
+            child: BanglaPanel(
+              style: settings.banglaPanel,
+              theme: theme,
+              translatedText: longBangla,
+              highlightedStart: s,
+              highlightedEnd: e,
+              highlightNonce: nonce,
+              isSentenceFallback: false,
+              alignmentStatus: 'Aligned',
+              searchMatches: const [],
+              activeSearchIdx: 0,
+              onCopy: () {},
+              onExplainRequested: (_) {},
+            ),
+          ),
+        ),
+      );
+    }
+
+    await tester.pumpWidget(buildBangla(null, null, 0));
+    final initialPixels =
+        tester.state<ScrollableState>(find.byType(Scrollable)).position.pixels;
+    expect(initialPixels, equals(0.0));
+
+    await tester.pumpWidget(buildBangla(hlStart, hlEnd, 1));
+    await tester.pumpAndSettle();
+
+    final scrolledPixels =
+        tester.state<ScrollableState>(find.byType(Scrollable)).position.pixels;
+    expect(scrolledPixels, greaterThan(50.0));
   });
 
   test('Gemini multi-part thoughts and batch-2 ID renumbering align accurately', () {

@@ -197,71 +197,9 @@ class _TouchableEnglishPanelState extends State<TouchableEnglishPanel> {
         border: Border.all(color: border),
       ),
       clipBehavior: Clip.antiAlias,
-      child: Column(
+      child: Stack(
         children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: chromeSurface,
-              border: Border(bottom: BorderSide(color: border)),
-            ),
-            child: Row(
-              children: [
-                Text(
-                  'ENGLISH TEXT',
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.8,
-                    color: muted,
-                  ),
-                ),
-                if (widget.readMode) ...[
-                  const SizedBox(width: 6),
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0F766E).withValues(alpha: 0.15),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: const Text(
-                      'Touch word',
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w600,
-                        color: Color(0xFF0F766E),
-                      ),
-                    ),
-                  ),
-                ],
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    '${widget.wordCount} words',
-                    textAlign: TextAlign.right,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11, color: muted),
-                  ),
-                ),
-                const SizedBox(width: 4),
-                _MiniIconButton(
-                  icon: Icons.document_scanner_outlined,
-                  tooltip: 'Scan / Upload Image (OCR)',
-                  color: accent,
-                  onTap: widget.onUploadImageOcr,
-                ),
-                const SizedBox(width: 2),
-                _MiniIconButton(
-                  icon: Icons.copy_rounded,
-                  tooltip: 'Copy English text',
-                  color: muted,
-                  onTap: widget.onCopy,
-                ),
-              ],
-            ),
-          ),
-          Expanded(
+          Positioned.fill(
             child: widget.readMode
                 ? GestureDetector(
                     behavior: HitTestBehavior.opaque,
@@ -271,8 +209,8 @@ class _TouchableEnglishPanelState extends State<TouchableEnglishPanel> {
                       child: SingleChildScrollView(
                         controller: _scrollController,
                         padding: EdgeInsets.symmetric(
-                          horizontal:
-                              widget.style.marginHorizontal + widget.style.padding,
+                          horizontal: widget.style.marginHorizontal +
+                              widget.style.padding,
                           vertical: widget.style.padding,
                         ),
                         child: SizedBox(
@@ -308,6 +246,33 @@ class _TouchableEnglishPanelState extends State<TouchableEnglishPanel> {
                       ),
                     ),
                   ),
+          ),
+          Positioned(
+            top: 4,
+            right: 4,
+            child: Container(
+              decoration: BoxDecoration(
+                color: chromeSurface.withValues(alpha: 0.78),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _MiniIconButton(
+                    icon: Icons.document_scanner_outlined,
+                    tooltip: 'Scan / Upload Image (OCR)',
+                    color: accent,
+                    onTap: widget.onUploadImageOcr,
+                  ),
+                  _MiniIconButton(
+                    icon: Icons.copy_rounded,
+                    tooltip: 'Copy English text',
+                    color: muted,
+                    onTap: widget.onCopy,
+                  ),
+                ],
+              ),
+            ),
           ),
         ],
       ),

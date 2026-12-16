@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/services.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 final RegExp _voiceTokenRe = RegExp(r"[A-Za-z0-9]+(?:['\u2019-][A-Za-z0-9]+)*");
@@ -154,6 +157,10 @@ SpokenWordMatch? findSpokenWordMatch(
 }
 
 class VoiceService {
+  static const MethodChannel _nativeChannel = MethodChannel('com.cholopori/voice');
+  static const EventChannel _nativeEvents =
+      EventChannel('com.cholopori/voice_events');
+
   final SpeechToText _speech = SpeechToText();
   bool _initialized = false;
   bool _active = false;
@@ -161,8 +168,40 @@ class VoiceService {
   int _lastWordCount = 0;
   String _lastTailWord = '';
   Timer? _restartTimer;
+  StreamSubscription<dynamic>? _nativeSub;
+
+  void Function()? _onReadyCb;
+  void Function(List<String> words, String fullTranscript)? _onWordsCb;
+  void Function(String status)? _onStatusCb;
+  void Function(String error)? _onErrorCb;
 
   bool get isListening => _active;
+
+  bool get _useNativeAndroid => !kIsWeb && Platform.isAndroid;
+
+  void _emitTranscriptDelta(
+    String rawText,
+    void Function(List<String> words, String fullTranscript) onWords,
+  ) {
+    final text = rawText.trim();
+    if (text.isEmpty) return;
+    final tokens =
+        text.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
+    final delta = <String>[];
+    if (tokens.length > _lastWordCount) {
+      delta.addAll(tokens.sublist(_lastWordCount));
+    } else if (tokens.length == _lastWordCount &&
+        tokens.isNotEmpty &&
+        tokens.last != _lastTailWord) {
+      delta.add(tokens.last);
+    }
+    _lastWordCount = tokens.length;
+    if (tokens.isNotEmpty) _lastTailWord = tokens.last;
+
+    if (delta.isNotEmpty) {
+      onWords(delta, text);
+    }
+  }
 
   Future<void> start({
     required void Function() onReady,
@@ -172,37 +211,59 @@ class VoiceService {
   }) async {
     _active = true;
     _generation++;
+    _onReadyCb = onReady;
+    _onWordsCb = onWords;
+    _onStatusCb = onStatus;
+    _onErrorCb = onError;
     final myGen = _generation;
+
+    if (_useNativeAndroid) {
+      await _startNativeAndroid(
+        myGen: myGen,
+        onReady: onReady,
+        onWords: onWords,
+        onStatus: onStatus,
+        onError: onError,
+      );
+      return;
+    }
 
     if (!_initialized) {
       final ok = await _speech.initialize(
         onStatus: (status) {
-          if (!_active || myGen != _generation) return;
+          if (!_active) return;
           if (status == 'done' || status == 'notListening') {
+            final cbWords = _onWordsCb;
+            final cbStatus = _onStatusCb;
+            final cbError = _onErrorCb;
+            if (cbWords == null || cbStatus == null || cbError == null) return;
             _scheduleRestart(
-              myGen: myGen,
-              onWords: onWords,
-              onStatus: onStatus,
-              onError: onError,
+              myGen: _generation,
+              onWords: cbWords,
+              onStatus: cbStatus,
+              onError: cbError,
             );
           }
         },
         onError: (err) {
-          if (!_active || myGen != _generation) return;
+          if (!_active) return;
           final msg = err.errorMsg.toLowerCase();
           if (msg.contains('permission') || msg.contains('denied')) {
             _active = false;
-            onError(
+            _onErrorCb?.call(
               'Microphone permission was denied. Allow Microphone access in Android Settings.',
             );
             return;
           }
-          // Recover seamlessly from silence/timeout/cancel errors while reading
+          final cbWords = _onWordsCb;
+          final cbStatus = _onStatusCb;
+          final cbError = _onErrorCb;
+          if (cbWords == null || cbStatus == null || cbError == null) return;
           _scheduleRestart(
-            myGen: myGen,
-            onWords: onWords,
-            onStatus: onStatus,
-            onError: onError,
+            myGen: _generation,
+            onWords: cbWords,
+            onStatus: cbStatus,
+            onError: cbError,
             delayMs: 300,
           );
         },
@@ -222,6 +283,94 @@ class VoiceService {
     await _beginListenPass(myGen: myGen, onWords: onWords, onStatus: onStatus);
   }
 
+  Future<void> _startNativeAndroid({
+    required int myGen,
+    required void Function() onReady,
+    required void Function(List<String> words, String fullTranscript) onWords,
+    required void Function(String status) onStatus,
+    required void Function(String error) onError,
+  }) async {
+    await _nativeSub?.cancel();
+    _nativeSub = null;
+    _lastWordCount = 0;
+    _lastTailWord = '';
+
+    _nativeSub = _nativeEvents.receiveBroadcastStream().listen(
+      (event) {
+        if (!_active || myGen != _generation || event is! Map) return;
+        final type = event['type']?.toString() ?? '';
+        final text = event['text']?.toString() ?? '';
+        switch (type) {
+          case 'ready':
+            _onReadyCb?.call();
+            break;
+          case 'partial':
+            _emitTranscriptDelta(text, onWords);
+            break;
+          case 'segment':
+            _emitTranscriptDelta(text, onWords);
+            _lastWordCount = 0;
+            _lastTailWord = '';
+            break;
+          case 'status':
+            if (text.isNotEmpty) onStatus(text);
+            break;
+          case 'error':
+            _active = false;
+            onError(
+              text.isNotEmpty
+                  ? text
+                  : 'Speech recognition error on this device.',
+            );
+            break;
+        }
+      },
+      onError: (_) {
+        if (!_active || myGen != _generation) return;
+        _active = false;
+        onError('Native speech stream failed.');
+      },
+    );
+
+    try {
+      var res = await _nativeChannel.invokeMethod<String>('start');
+      if (!_active || myGen != _generation) return;
+
+      if (res == 'needs_permission') {
+        // Trigger standard Android runtime RECORD_AUDIO prompt safely
+        final ok = await _speech.initialize();
+        try {
+          await _speech.stop();
+        } catch (_) {}
+        if (!_active || myGen != _generation) return;
+        if (!ok) {
+          _active = false;
+          onError(
+            'Microphone permission was denied. Allow Microphone access in Android Settings.',
+          );
+          return;
+        }
+        _initialized = true;
+        res = await _nativeChannel.invokeMethod<String>('start');
+        if (!_active || myGen != _generation) return;
+        if (res != 'started') {
+          _active = false;
+          onError(
+            'Microphone permission is required for continuous Voice Mode.',
+          );
+          return;
+        }
+      }
+    } on PlatformException catch (exc) {
+      if (!_active || myGen != _generation) return;
+      _active = false;
+      onError(
+        exc.message ??
+            'Speech recognition is unavailable on this device.',
+      );
+    }
+  }
+
   Future<void> _beginListenPass({
     required int myGen,
     required void Function(List<String> words, String fullTranscript) onWords,
@@ -234,25 +383,7 @@ class VoiceService {
     await _speech.listen(
       onResult: (result) {
         if (!_active || myGen != _generation) return;
-        final text = result.recognizedWords.trim();
-        if (text.isNotEmpty) {
-          final tokens =
-              text.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
-          final delta = <String>[];
-          if (tokens.length > _lastWordCount) {
-            delta.addAll(tokens.sublist(_lastWordCount));
-          } else if (tokens.length == _lastWordCount &&
-              tokens.isNotEmpty &&
-              tokens.last != _lastTailWord) {
-            delta.add(tokens.last);
-          }
-          _lastWordCount = tokens.length;
-          if (tokens.isNotEmpty) _lastTailWord = tokens.last;
-
-          if (delta.isNotEmpty) {
-            onWords(delta, text);
-          }
-        }
+        _emitTranscriptDelta(result.recognizedWords, onWords);
         if (result.finalResult && _active && myGen == _generation) {
           _scheduleRestart(
             myGen: myGen,
@@ -302,6 +433,14 @@ class VoiceService {
     _generation++;
     _restartTimer?.cancel();
     _restartTimer = null;
+    await _nativeSub?.cancel();
+    _nativeSub = null;
+    if (_useNativeAndroid) {
+      try {
+        await _nativeChannel.invokeMethod<void>('stop');
+      } catch (_) {}
+      return;
+    }
     try {
       await _speech.stop();
     } catch (_) {}

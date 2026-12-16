@@ -31,12 +31,6 @@ class WordDetailsPanel extends StatelessWidget {
     final badgeFg = parseHexColor(style.highlightTextColor);
     final textAlign = mapTextAlign(style.textAlignment);
 
-    final statusText = result != null
-        ? '${result!.word} • ${result!.grammaticalIdentity}'
-        : (loadingWord != null
-            ? "Looking up '$loadingWord'..."
-            : 'Touch a word in Read Mode');
-
     return Container(
       decoration: BoxDecoration(
         color: panelBg,
@@ -44,63 +38,15 @@ class WordDetailsPanel extends StatelessWidget {
         border: Border.all(color: border),
       ),
       clipBehavior: Clip.antiAlias,
-      child: Column(
+      child: Stack(
         children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: chromeSurface,
-              border: Border(bottom: BorderSide(color: border)),
-            ),
-            child: Row(
-              children: [
-                Text(
-                  'WORD DETAILS',
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.8,
-                    color: muted,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    statusText,
-                    textAlign: TextAlign.right,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11, color: muted),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                InkWell(
-                  onTap: onCustomizeStyle,
-                  borderRadius: BorderRadius.circular(6),
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      border: Border.all(color: border),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      'Style',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: parseHexColor(theme.chromeText),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Expanded(
+          Positioned.fill(
             child: SingleChildScrollView(
-              padding: EdgeInsets.symmetric(
-                horizontal: style.marginHorizontal + style.padding,
-                vertical: style.padding * 0.75,
+              padding: EdgeInsets.only(
+                left: style.marginHorizontal + style.padding,
+                right: style.marginHorizontal + style.padding + 26,
+                top: style.padding * 0.7,
+                bottom: style.padding * 0.7,
               ),
               child: SizedBox(
                 width: double.infinity,
@@ -110,6 +56,25 @@ class WordDetailsPanel extends StatelessWidget {
                   badgeBg: badgeBg,
                   badgeFg: badgeFg,
                   textAlign: textAlign,
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            top: 4,
+            right: 4,
+            child: Tooltip(
+              message: 'Customize Word Details style',
+              child: Material(
+                color: chromeSurface.withValues(alpha: 0.78),
+                borderRadius: BorderRadius.circular(8),
+                child: InkWell(
+                  onTap: onCustomizeStyle,
+                  borderRadius: BorderRadius.circular(8),
+                  child: Padding(
+                    padding: const EdgeInsets.all(5),
+                    child: Icon(Icons.tune_rounded, size: 15, color: muted),
+                  ),
                 ),
               ),
             ),
