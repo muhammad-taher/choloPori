@@ -606,6 +606,7 @@ class _NewspaperSheetBodyState extends State<_NewspaperSheetBody> {
                           ),
                         )
                       : ListView.separated(
+                          cacheExtent: 600,
                           padding: const EdgeInsets.all(10),
                           itemCount: filtered.length,
                           separatorBuilder: (_, __) =>

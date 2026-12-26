@@ -1,11 +1,26 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'models/models.dart';
 import 'screens/home_screen.dart';
 import 'services/database_service.dart';
 import 'theme/theme_manager.dart';
 
+class ReadingScrollBehavior extends MaterialScrollBehavior {
+  const ReadingScrollBehavior();
+
+  @override
+  ScrollPhysics getScrollPhysics(BuildContext context) {
+    return const BouncingScrollPhysics(
+      decelerationRate: ScrollDecelerationRate.normal,
+      parent: AlwaysScrollableScrollPhysics(),
+    );
+  }
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Align high-frequency Android touch samples with 90Hz/120Hz display VSync
+  GestureBinding.instance.resamplingEnabled = true;
   final db = DatabaseService();
   final settings = await db.loadSettings();
   runApp(CholoPoriApp(db: db, initialSettings: settings));
@@ -41,6 +56,7 @@ class _CholoPoriAppState extends State<CholoPoriApp> {
     return MaterialApp(
       title: 'CholoPori',
       debugShowCheckedModeBanner: false,
+      scrollBehavior: const ReadingScrollBehavior(),
       theme: buildMaterialTheme(preset),
       home: HomeScreen(
         db: widget.db,

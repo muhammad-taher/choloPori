@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:cholopori/main.dart';
 import 'package:cholopori/models/models.dart';
 import 'package:cholopori/services/ai_service.dart';
 import 'package:cholopori/services/alignment_engine.dart';
@@ -575,5 +576,17 @@ void main() {
     expect(find.byType(RichText), findsWidgets);
     expect(tester.takeException(), isNull);
     ctrl.dispose();
+  });
+
+  testWidgets('ReadingScrollBehavior uses silky BouncingScrollPhysics', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        scrollBehavior: const ReadingScrollBehavior(),
+        home: const Scaffold(body: SizedBox.shrink()),
+      ),
+    );
+    final ctx = tester.element(find.byType(SizedBox));
+    final physics = const ReadingScrollBehavior().getScrollPhysics(ctx);
+    expect(physics, isA<BouncingScrollPhysics>());
   });
 }

@@ -280,7 +280,7 @@ class _TouchableEnglishPanelState extends State<TouchableEnglishPanel> {
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: border),
       ),
-      clipBehavior: Clip.antiAlias,
+      clipBehavior: Clip.hardEdge,
       child: Stack(
         children: [
           Positioned.fill(
@@ -303,10 +303,12 @@ class _TouchableEnglishPanelState extends State<TouchableEnglishPanel> {
                             ),
                             child: SizedBox(
                               width: double.infinity,
-                              child: RichText(
-                                key: _richTextKey,
-                                textAlign: textAlign,
-                                text: _buildHighlightedSpan(baseStyle, maxImgW),
+                              child: RepaintBoundary(
+                                child: RichText(
+                                  key: _richTextKey,
+                                  textAlign: textAlign,
+                                  text: _buildHighlightedSpan(baseStyle, maxImgW),
+                                ),
                               ),
                             ),
                           ),
@@ -387,60 +389,68 @@ class _InlineNewsImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: SizedBox(
-        width: maxWidth,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: maxWidth,
-                  maxHeight: 280,
-                ),
-                child: Image.network(
-                  url,
-                  fit: BoxFit.contain,
-                  loadingBuilder: (ctx, child, progress) {
-                    if (progress == null) return child;
-                    return Container(
-                      width: maxWidth,
-                      height: 150,
-                      decoration: BoxDecoration(
-                        border: Border.all(color: borderColor),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: const Center(
-                        child: SizedBox(
-                          width: 22,
-                          height: 22,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+    final cacheW = (maxWidth * MediaQuery.devicePixelRatioOf(context))
+        .round()
+        .clamp(240, 1440);
+    return RepaintBoundary(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: SizedBox(
+          width: maxWidth,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: maxWidth,
+                    maxHeight: 280,
+                  ),
+                  child: Image.network(
+                    url,
+                    cacheWidth: cacheW,
+                    gaplessPlayback: true,
+                    filterQuality: FilterQuality.medium,
+                    fit: BoxFit.contain,
+                    loadingBuilder: (ctx, child, progress) {
+                      if (progress == null) return child;
+                      return Container(
+                        width: maxWidth,
+                        height: 150,
+                        decoration: BoxDecoration(
+                          border: Border.all(color: borderColor),
+                          borderRadius: BorderRadius.circular(8),
                         ),
-                      ),
-                    );
-                  },
-                  errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                        child: const Center(
+                          child: SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                        ),
+                      );
+                    },
+                    errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                  ),
                 ),
               ),
-            ),
-            if (caption.trim().isNotEmpty) ...[
-              const SizedBox(height: 4),
-              Text(
-                caption.trim(),
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontStyle: FontStyle.italic,
-                  color: mutedColor,
-                  height: 1.25,
+              if (caption.trim().isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  caption.trim(),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontStyle: FontStyle.italic,
+                    color: mutedColor,
+                    height: 1.25,
+                  ),
                 ),
-              ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );

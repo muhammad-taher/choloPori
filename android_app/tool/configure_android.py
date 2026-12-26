@@ -69,6 +69,54 @@ class MainActivity : FlutterActivity() {
     private var sentReadyForSession = false
     private var restartScheduled = false
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableHighestRefreshRate()
+        window.decorView.post { enableHighestRefreshRate() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        enableHighestRefreshRate()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            enableHighestRefreshRate()
+        }
+    }
+
+    private fun enableHighestRefreshRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        try {
+            val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+
+            val currentMode = activeDisplay.mode
+            val supported = activeDisplay.supportedModes
+            val sameResModes = supported.filter {
+                it.physicalWidth == currentMode.physicalWidth &&
+                    it.physicalHeight == currentMode.physicalHeight
+            }
+            val bestMode = (if (sameResModes.isNotEmpty()) sameResModes else supported.toList())
+                .maxByOrNull { it.refreshRate } ?: return
+
+            val attrs = window.attributes
+            if (attrs.preferredDisplayModeId != bestMode.modeId ||
+                attrs.preferredRefreshRate != bestMode.refreshRate
+            ) {
+                attrs.preferredDisplayModeId = bestMode.modeId
+                attrs.preferredRefreshRate = bestMode.refreshRate
+                window.attributes = attrs
+            }
+        } catch (_: Exception) {}
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
@@ -463,7 +511,7 @@ def main() -> None:
     write_proguard_rules(root)
     write_main_activity(root)
     cleanup_template_test(root)
-    print("Configured AndroidManifest.xml, MainActivity continuous voice, ProGuard rules, and Gradle minSdk=21, compileSdk=35 successfully.")
+    print("Configured AndroidManifest.xml, MainActivity high refresh rate & continuous voice, ProGuard rules, and Gradle minSdk=21, compileSdk=35 successfully.")
 
 
 if __name__ == "__main__":

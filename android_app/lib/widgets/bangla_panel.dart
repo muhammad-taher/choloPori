@@ -270,7 +270,7 @@ class _BanglaPanelState extends State<BanglaPanel> {
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: border),
       ),
-      clipBehavior: Clip.antiAlias,
+      clipBehavior: Clip.hardEdge,
       child: Stack(
         children: [
           LayoutBuilder(
@@ -289,23 +289,25 @@ class _BanglaPanelState extends State<BanglaPanel> {
                   ),
                   child: SizedBox(
                     width: double.infinity,
-                    child: SelectableText.rich(
-                      _buildBanglaSpan(baseStyle),
-                      textAlign: textAlign,
-                      onSelectionChanged: (selection, _) {
-                        final t = widget.translatedText;
-                        if (selection.start >= 0 &&
-                            selection.end > selection.start &&
-                            selection.end <= t.length) {
-                          final picked =
-                              t.substring(selection.start, selection.end).trim();
-                          if (picked != _selectedBangla) {
-                            setState(() => _selectedBangla = picked);
+                    child: RepaintBoundary(
+                      child: SelectableText.rich(
+                        _buildBanglaSpan(baseStyle),
+                        textAlign: textAlign,
+                        onSelectionChanged: (selection, _) {
+                          final t = widget.translatedText;
+                          if (selection.start >= 0 &&
+                              selection.end > selection.start &&
+                              selection.end <= t.length) {
+                            final picked =
+                                t.substring(selection.start, selection.end).trim();
+                            if (picked != _selectedBangla) {
+                              setState(() => _selectedBangla = picked);
+                            }
+                          } else if (_selectedBangla.isNotEmpty) {
+                            setState(() => _selectedBangla = '');
                           }
-                        } else if (_selectedBangla.isNotEmpty) {
-                          setState(() => _selectedBangla = '');
-                        }
-                      },
+                        },
+                      ),
                     ),
                   ),
                 ),
