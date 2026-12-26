@@ -110,6 +110,8 @@ class AppSettings {
   String cloudflareAccountId;
   String cloudflareModel;
   String geminiModel;
+  String newspaperAiProvider; // 'auto' | 'gemini' | 'cloudflare' | 'none'
+  String newspaperAiModel;
   bool autoTranslate;
   int autoTranslateDelayMs;
   bool readModeEnabled;
@@ -129,6 +131,8 @@ class AppSettings {
     this.cloudflareAccountId = '',
     this.cloudflareModel = '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
     this.geminiModel = 'gemini-2.5-flash',
+    this.newspaperAiProvider = 'auto',
+    this.newspaperAiModel = '',
     this.autoTranslate = false,
     this.autoTranslateDelayMs = 1200,
     this.readModeEnabled = true,
@@ -172,6 +176,8 @@ class AppSettings {
     String? cloudflareAccountId,
     String? cloudflareModel,
     String? geminiModel,
+    String? newspaperAiProvider,
+    String? newspaperAiModel,
     bool? autoTranslate,
     int? autoTranslateDelayMs,
     bool? readModeEnabled,
@@ -191,6 +197,8 @@ class AppSettings {
       cloudflareAccountId: cloudflareAccountId ?? this.cloudflareAccountId,
       cloudflareModel: cloudflareModel ?? this.cloudflareModel,
       geminiModel: geminiModel ?? this.geminiModel,
+      newspaperAiProvider: newspaperAiProvider ?? this.newspaperAiProvider,
+      newspaperAiModel: newspaperAiModel ?? this.newspaperAiModel,
       autoTranslate: autoTranslate ?? this.autoTranslate,
       autoTranslateDelayMs: autoTranslateDelayMs ?? this.autoTranslateDelayMs,
       readModeEnabled: readModeEnabled ?? this.readModeEnabled,
@@ -212,6 +220,8 @@ class AppSettings {
         'cloudflareAccountId': cloudflareAccountId,
         'cloudflareModel': cloudflareModel,
         'geminiModel': geminiModel,
+        'newspaperAiProvider': newspaperAiProvider,
+        'newspaperAiModel': newspaperAiModel,
         'autoTranslate': autoTranslate,
         'autoTranslateDelayMs': autoTranslateDelayMs,
         'readModeEnabled': readModeEnabled,
@@ -227,6 +237,9 @@ class AppSettings {
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
+    final rawNewsProvider =
+        (json['newspaperAiProvider'] as String? ?? 'auto').trim().toLowerCase();
+    const validNewsProviders = {'auto', 'gemini', 'cloudflare', 'none'};
     return AppSettings(
       themeName: json['themeName'] as String? ?? 'Newspaper',
       aiProvider: json['aiProvider'] as String? ?? 'google_translate',
@@ -234,6 +247,10 @@ class AppSettings {
       cloudflareModel: json['cloudflareModel'] as String? ??
           '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
       geminiModel: json['geminiModel'] as String? ?? 'gemini-2.5-flash',
+      newspaperAiProvider: validNewsProviders.contains(rawNewsProvider)
+          ? rawNewsProvider
+          : 'auto',
+      newspaperAiModel: (json['newspaperAiModel'] as String? ?? '').trim(),
       autoTranslate: json['autoTranslate'] as bool? ?? false,
       autoTranslateDelayMs:
           (json['autoTranslateDelayMs'] as num?)?.toInt() ?? 1200,
@@ -625,3 +642,148 @@ const List<ModelOption> kSupportedGeminiModels = [
     'Gemini 2.0 Flash — Previous generation fast model',
   ),
 ];
+
+// ---------------------------------------------------------------------------
+// Newspaper Mode Models (The Daily Star)
+// ---------------------------------------------------------------------------
+
+class NewspaperHeadline {
+  final String headline;
+  final String url;
+  final String category;
+  final String publishedTime;
+  final String summary;
+
+  const NewspaperHeadline({
+    required this.headline,
+    required this.url,
+    this.category = '',
+    this.publishedTime = '',
+    this.summary = '',
+  });
+}
+
+class ArticleBlock {
+  final String kind; // 'paragraph' | 'image'
+  final String text;
+  final String imageUrl;
+  final String caption;
+
+  const ArticleBlock({
+    required this.kind,
+    this.text = '',
+    this.imageUrl = '',
+    this.caption = '',
+  });
+}
+
+class NewspaperArticleEditorPayload {
+  final String text;
+  final List<String> imageUrls;
+  final List<String> imageCaptions;
+  final int headlineLength;
+  final int? metaStart;
+  final int? metaEnd;
+
+  const NewspaperArticleEditorPayload({
+    required this.text,
+    required this.imageUrls,
+    required this.imageCaptions,
+    required this.headlineLength,
+    this.metaStart,
+    this.metaEnd,
+  });
+}
+
+class NewspaperArticle {
+  final String headline;
+  final String url;
+  final String category;
+  final String byline;
+  final String publishedAt;
+  final List<ArticleBlock> blocks;
+  final String scraperUsed;
+
+  const NewspaperArticle({
+    required this.headline,
+    required this.url,
+    this.category = '',
+    this.byline = '',
+    this.publishedAt = '',
+    this.blocks = const [],
+    this.scraperUsed = '',
+  });
+
+  String plainText() {
+    final parts = <String>[];
+    if (headline.trim().isNotEmpty) parts.add(headline.trim());
+    final meta = [category, publishedAt, byline]
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty)
+        .join(' • ');
+    if (meta.isNotEmpty) parts.add(meta);
+    for (final blk in blocks) {
+      if (blk.kind == 'paragraph' && blk.text.trim().isNotEmpty) {
+        parts.add(blk.text.trim());
+      }
+    }
+    return parts.join('\n\n');
+  }
+
+  NewspaperArticleEditorPayload buildEditorPayload() {
+    final buf = StringBuffer();
+    final urls = <String>[];
+    final captions = <String>[];
+    var headlineLen = 0;
+    int? metaStart;
+    int? metaEnd;
+    var first = true;
+
+    void addBreak() {
+      if (first) {
+        first = false;
+      } else {
+        buf.write('\n\n');
+      }
+    }
+
+    final cleanHeadline = headline.trim();
+    if (cleanHeadline.isNotEmpty) {
+      addBreak();
+      buf.write(cleanHeadline);
+      headlineLen = cleanHeadline.length;
+    }
+
+    final meta = [category, publishedAt, byline]
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty)
+        .join(' • ');
+    if (meta.isNotEmpty) {
+      addBreak();
+      metaStart = buf.length;
+      buf.write(meta);
+      metaEnd = metaStart + meta.length;
+    }
+
+    for (final blk in blocks) {
+      if (blk.kind == 'image' && blk.imageUrl.trim().isNotEmpty) {
+        addBreak();
+        buf.write('\uFFFC');
+        urls.add(blk.imageUrl.trim());
+        captions.add(blk.caption.trim());
+      } else if (blk.kind == 'paragraph' && blk.text.trim().isNotEmpty) {
+        addBreak();
+        buf.write(blk.text.trim());
+      }
+    }
+
+    return NewspaperArticleEditorPayload(
+      text: buf.toString(),
+      imageUrls: urls,
+      imageCaptions: captions,
+      headlineLength: headlineLen,
+      metaStart: metaStart,
+      metaEnd: metaEnd,
+    );
+  }
+}

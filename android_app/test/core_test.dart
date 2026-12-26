@@ -1,10 +1,12 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:cholopori/models/models.dart';
 import 'package:cholopori/services/ai_service.dart';
 import 'package:cholopori/services/alignment_engine.dart';
 import 'package:cholopori/services/database_service.dart';
+import 'package:cholopori/services/newspaper_service.dart';
 import 'package:cholopori/services/text_segmentation.dart';
 import 'package:cholopori/services/voice_service.dart';
 import 'package:cholopori/services/word_lookup_service.dart';
@@ -378,5 +380,200 @@ void main() {
     expect(fromNumbered.length, 2);
     expect(fromNumbered[0].bnText, 'এটি প্রথম বাক্য।');
     expect(fromNumbered[1].bnText, 'এটি দ্বিতীয় বাক্য।');
+  });
+
+  test('AppSettings newspaper AI provider/model serialization and validation', () {
+    final s = AppSettings(
+      aiProvider: 'google_translate',
+      newspaperAiProvider: 'gemini',
+      newspaperAiModel: 'gemini-2.5-flash-lite',
+    );
+    final json = s.toJson();
+    expect(json['newspaperAiProvider'], 'gemini');
+    expect(json['newspaperAiModel'], 'gemini-2.5-flash-lite');
+
+    final restored = AppSettings.fromJson(json);
+    expect(restored.aiProvider, 'google_translate');
+    expect(restored.newspaperAiProvider, 'gemini');
+    expect(restored.newspaperAiModel, 'gemini-2.5-flash-lite');
+
+    final fallback = AppSettings.fromJson({
+      'newspaperAiProvider': 'unknown_provider',
+      'newspaperAiModel': '  custom-model  ',
+    });
+    expect(fallback.newspaperAiProvider, 'auto');
+    expect(fallback.newspaperAiModel, 'custom-model');
+  });
+
+  test('segmentEnglishText skips image placeholder paragraphs and preserves offsets', () {
+    const src = 'First sentence here.\n\n\uFFFC\n\nSecond sentence follows.';
+    final segs = segmentEnglishText(src);
+    expect(segs.length, 2);
+    expect(segs[0].text, 'First sentence here.');
+    expect(segs[1].text, 'Second sentence follows.');
+    expect(src.substring(segs[0].start, segs[0].end), segs[0].text);
+    expect(src.substring(segs[1].start, segs[1].end), segs[1].text);
+
+    final doc = buildAlignedDocument(
+      sourceText: src,
+      sourceSentences: segs,
+      translatedSentences: const [
+        SentenceTranslationInput(id: 1, bnText: 'প্রথম বাক্য এখানে।'),
+        SentenceTranslationInput(id: 2, bnText: 'দ্বিতীয় বাক্যটি অনুসরণ করে।'),
+      ],
+    );
+    final idx = AlignmentLookupIndex(doc);
+    final hit = idx.lookupAtEnglishPos(src, src.indexOf('follows'));
+    expect(hit, isNotNull);
+    expect(hit!.bnMatchedText, contains('দ্বিতীয় বাক্যটি'));
+  });
+
+  test('Daily Star HTML distiller handles AVIF, list authors, and teaser headings', () {
+    const listingHtml = '''
+<!DOCTYPE html>
+<html><body>
+  <nav><a href="/about">About The Daily Star Website Link</a></nav>
+  <main>
+    <h2><a href="/news/politics/news/parliament-session-begins-4411223">Parliament session begins in Dhaka with reform agenda</a></h2>
+    <h3><a href="/sports/cricket/news/tigers-win-series-4411229">Tigers clinch thrilling series win</a></h3>
+  </main>
+  <footer><a href="/privacy">Privacy Policy Terms and Conditions</a></footer>
+</body></html>
+''';
+    final candidates = distillHeadlineCandidates(listingHtml);
+    expect(candidates.length, 2);
+    expect(candidates.first.text, contains('Parliament session begins'));
+    expect(candidates.first.section, 'Politics');
+
+    const articleHtml = '''
+<!DOCTYPE html>
+<html>
+<head>
+  <meta property="og:title" content="Global trade talks resume" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "NewsArticle",
+    "headline": "Global trade talks resume",
+    "author": {"@type": "Person", "name": ["AFP", "Washington"]}
+  }
+  </script>
+</head>
+<body>
+  <article>
+    <h1>Global trade talks resume</h1>
+    <a href="/news/bangladesh/news/other-999999"><h2>Related teaser headline</h2></a>
+    <img src="/sites/default/files/styles/big_1/public/2026-12/talks.jpg.avif" alt="Delegates" />
+    <img src="https://www.thedailystar.net/sites/default/files/en_one_banner.jpeg" alt="Ad Banner" />
+    <h2>Background</h2>
+    <p>Diplomats from twelve nations gathered in Geneva today to resume stalled negotiations on tariffs.</p>
+    <p>Officials said a preliminary framework could be reached before the end of next quarter.</p>
+  </article>
+</body></html>
+''';
+    final (meta, blocks) = distillArticleBlocks(
+      articleHtml,
+      'https://www.thedailystar.net/world/news/global-trade-talks-4411999',
+    );
+    expect(meta['byline'], 'AFP, Washington');
+    expect(blocks.any((b) => b.text == 'Related teaser headline'), isFalse);
+    expect(blocks.any((b) => b.text == 'Background'), isTrue);
+    expect(blocks.any((b) => b.imageUrl.contains('en_one_banner')), isFalse);
+    final imgBlock = blocks.firstWhere((b) => b.kind == 'image');
+    expect(imgBlock.imageUrl, endsWith('/talks.jpg'));
+  });
+
+  test('DailyStarScraperService honors configureAi none and skips AI cleanly', () async {
+    const html = '''
+<html><body><main>
+  <h2><a href="/news/politics/news/sample-story-4411223">Sample headline for adaptive parser test</a></h2>
+</main></body></html>
+''';
+    final svc = DailyStarScraperService(
+      httpGet: (uri, {headers}) async => http.Response(html, 200),
+    );
+    svc.configureAi('none', '');
+    final (headlines, label) = await svc.fetchTodaysHeadlines(
+      settings: AppSettings(newspaperAiProvider: 'none'),
+      useAi: true,
+    );
+    expect(label, 'Adaptive Parser');
+    expect(headlines.length, 1);
+    expect(headlines.first.headline, 'Sample headline for adaptive parser test');
+  });
+
+  test('CancelToken cancels UnifiedAiService.translateAndAlign immediately', () async {
+    final token = CancelToken();
+    token.cancel();
+    final svc = UnifiedAiService(DatabaseService());
+    await expectLater(
+      svc.translateAndAlign(
+        englishText: 'Hello world.',
+        settings: AppSettings(),
+        cancelToken: token,
+      ),
+      throwsA(isA<TranslationCancelledException>()),
+    );
+  });
+
+  testWidgets('TouchableEnglishPanel renders inline image placeholder cleanly', (tester) async {
+    final settings = AppSettings();
+    final theme = kThemePresets[settings.themeName]!;
+    const article = NewspaperArticle(
+      headline: 'Clean air matters',
+      url: 'https://www.thedailystar.net/opinion/news/clean-air-123456',
+      category: 'Editorial',
+      byline: 'Editorial Desk',
+      blocks: [
+        ArticleBlock(
+          kind: 'image',
+          imageUrl: 'https://www.thedailystar.net/photo.jpg',
+          caption: 'Morning haze',
+        ),
+        ArticleBlock(
+          kind: 'paragraph',
+          text: 'Residents demand stronger air quality enforcement.',
+        ),
+      ],
+    );
+    final payload = article.buildEditorPayload();
+    final ctrl = TextEditingController(text: payload.text);
+    expect(payload.imageUrls.length, 1);
+    expect(payload.text, contains('\uFFFC'));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 390,
+            height: 700,
+            child: TouchableEnglishPanel(
+              controller: ctrl,
+              style: settings.englishPanel,
+              theme: theme,
+              readMode: true,
+              sourceText: payload.text,
+              highlightedStart: null,
+              highlightedEnd: null,
+              searchMatches: const [],
+              activeSearchIdx: 0,
+              wordCount: 10,
+              inlineImageUrls: payload.imageUrls,
+              inlineImageCaptions: payload.imageCaptions,
+              headlineLength: payload.headlineLength,
+              metaStart: payload.metaStart,
+              metaEnd: payload.metaEnd,
+              onWordTouched: (_) {},
+              onCopy: () {},
+              onUploadImageOcr: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.byType(RichText), findsWidgets);
+    expect(tester.takeException(), isNull);
+    ctrl.dispose();
   });
 }

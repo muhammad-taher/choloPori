@@ -10,6 +10,7 @@ import '../models/models.dart';
 import '../services/ai_service.dart';
 import '../services/alignment_engine.dart';
 import '../services/database_service.dart';
+import '../services/newspaper_service.dart';
 import '../services/ocr_service.dart';
 import '../services/voice_service.dart';
 import '../services/word_lookup_service.dart';
@@ -17,6 +18,7 @@ import '../theme/theme_manager.dart';
 import '../widgets/bangla_panel.dart';
 import '../widgets/explanation_sheet.dart';
 import '../widgets/history_sheet.dart';
+import '../widgets/newspaper_sheet.dart';
 import '../widgets/touchable_english_panel.dart';
 import '../widgets/word_details_panel.dart';
 import 'settings_screen.dart';
@@ -40,6 +42,7 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   late AppSettings _settings;
   late UnifiedAiService _aiService;
+  late DailyStarScraperService _newspaperService;
   late WordLookupService _wordLookupService;
   final OcrService _ocrService = OcrService();
   final VoiceService _voiceService = VoiceService();
@@ -53,7 +56,19 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _settingProgrammatically = false;
 
   bool _translating = false;
+  bool _busyOther = false;
+  CancelToken? _translateCancelToken;
+  int _translateSeq = 0;
   String _loadingMessage = '';
+
+  List<NewspaperHeadline> _cachedHeadlines = [];
+  String _cachedHeadlinesScraper = '';
+  final Map<String, NewspaperArticle> _newspaperArticleCache = {};
+  List<String> _inlineImageUrls = const [];
+  List<String> _inlineImageCaptions = const [];
+  int _articleHeadlineLen = 0;
+  int? _articleMetaStart;
+  int? _articleMetaEnd;
   bool _voiceActive = false;
   String _statusBarText = 'Ready — paste or scan English text, then tap Translate.';
   String _alignmentBadge = 'Not translated';
@@ -88,6 +103,11 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     _settings = widget.initialSettings;
     _aiService = UnifiedAiService(widget.db);
+    _newspaperService = DailyStarScraperService(
+      aiService: _aiService,
+      aiProvider: _settings.newspaperAiProvider,
+      aiModel: _settings.newspaperAiModel,
+    );
     _wordLookupService = WordLookupService(widget.db);
     _englishCtrl.addListener(_onEnglishTextEdited);
     _restoreLastWorkspace();
@@ -98,6 +118,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _autoTranslateTimer?.cancel();
     _saveMetaTimer?.cancel();
     _wordCountTimer?.cancel();
+    _translateCancelToken?.cancel();
     _voiceService.stop();
     _englishCtrl.dispose();
     _searchCtrl.dispose();
@@ -146,9 +167,25 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  void _clearInlineArticleMeta() {
+    _inlineImageUrls = const [];
+    _inlineImageCaptions = const [];
+    _articleHeadlineLen = 0;
+    _articleMetaStart = null;
+    _articleMetaEnd = null;
+  }
+
+  int _countWords(String text) {
+    return RegExp(r'\b\w+\b').allMatches(text.replaceAll('\uFFFC', ' ')).length;
+  }
+
   void _onEnglishTextEdited() {
     if (_settingProgrammatically) return;
+    final currentObjCount = '\uFFFC'.allMatches(_englishCtrl.text).length;
+    final objChanged = _inlineImageUrls.isNotEmpty &&
+        currentObjCount != _inlineImageUrls.length;
     final needsStateUpdate = !_translationDirty ||
+        objChanged ||
         _enHighlightStart != null ||
         _enHighlightEnd != null ||
         _bnHighlightStart != null ||
@@ -157,6 +194,9 @@ class _HomeScreenState extends State<HomeScreen> {
     if (needsStateUpdate) {
       setState(() {
         _translationDirty = true;
+        if (objChanged) {
+          _clearInlineArticleMeta();
+        }
         _enHighlightStart = null;
         _enHighlightEnd = null;
         _bnHighlightStart = null;
@@ -169,13 +209,15 @@ class _HomeScreenState extends State<HomeScreen> {
     _wordCountTimer?.cancel();
     _wordCountTimer = Timer(const Duration(milliseconds: 160), () {
       if (!mounted) return;
-      final words = RegExp(r'\b\w+\b').allMatches(_englishCtrl.text).length;
+      final words = _countWords(_englishCtrl.text);
       if (words != _wordCount) {
         setState(() => _wordCount = words);
       }
     });
     _saveWorkspaceMeta();
-    if (_settings.autoTranslate && _englishCtrl.text.trim().isNotEmpty) {
+    if (_settings.autoTranslate &&
+        !_translating &&
+        _englishCtrl.text.replaceAll('\uFFFC', '').trim().isNotEmpty) {
       _autoTranslateTimer?.cancel();
       _autoTranslateTimer = Timer(
         Duration(milliseconds: _settings.autoTranslateDelayMs),
@@ -185,6 +227,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _loadSampleArticle() async {
+    _stopTranslation(silent: true);
     String sample;
     try {
       sample = await rootBundle.loadString('assets/sample_article.txt');
@@ -197,10 +240,11 @@ class _HomeScreenState extends State<HomeScreen> {
     _englishCtrl.text = sample;
     _settingProgrammatically = false;
     setState(() {
+      _clearInlineArticleMeta();
       _currentDoc = null;
       _alignmentIndex = AlignmentLookupIndex(null);
       _translationDirty = false;
-      _wordCount = RegExp(r'\b\w+\b').allMatches(sample).length;
+      _wordCount = _countWords(sample);
       _alignmentBadge = 'Not translated';
       _enHighlightStart = null;
       _enHighlightEnd = null;
@@ -216,6 +260,7 @@ class _HomeScreenState extends State<HomeScreen> {
     String translatedText,
     String docJson,
   ) {
+    _stopTranslation(silent: true);
     TranslationDocument? doc;
     if (docJson.trim().isNotEmpty) {
       try {
@@ -225,21 +270,34 @@ class _HomeScreenState extends State<HomeScreen> {
         }
       } catch (_) {}
     }
+    // Preserve exact character offsets for alignments while removing tofu glyphs
+    final cleanSrc = sourceText.replaceAll('\uFFFC', ' ');
+    if (doc != null && doc.sourceText.contains('\uFFFC')) {
+      doc = TranslationDocument(
+        sourceText: doc.sourceText.replaceAll('\uFFFC', ' '),
+        translatedText: doc.translatedText,
+        sentences: doc.sentences,
+        modelUsed: doc.modelUsed,
+        alignmentWarnings: doc.alignmentWarnings,
+        createdAt: doc.createdAt,
+      );
+    }
     _settingProgrammatically = true;
-    _englishCtrl.text = sourceText;
+    _englishCtrl.text = doc?.sourceText ?? cleanSrc;
     _settingProgrammatically = false;
     setState(() {
+      _clearInlineArticleMeta();
       _currentDoc = doc ??
           (translatedText.isNotEmpty
               ? TranslationDocument(
-                  sourceText: sourceText,
+                  sourceText: cleanSrc,
                   translatedText: translatedText,
                   sentences: const [],
                 )
               : null);
       _alignmentIndex = AlignmentLookupIndex(doc);
       _translationDirty = false;
-      _wordCount = RegExp(r'\b\w+\b').allMatches(sourceText).length;
+      _wordCount = _countWords(cleanSrc);
       _alignmentBadge = doc != null
           ? 'Aligned (${doc.sentences.length} sentences)'
           : 'Loaded';
@@ -249,12 +307,38 @@ class _HomeScreenState extends State<HomeScreen> {
       _bnHighlightEnd = null;
       _statusBarText = 'Loaded workspace. Touch words in Read Mode!';
     });
-    unawaited(_wordLookupService.prefetchWordsForText(sourceText));
+    unawaited(_wordLookupService.prefetchWordsForText(cleanSrc));
+  }
+
+  void _stopTranslation({bool silent = false}) {
+    if (!_translating) return;
+    _translateSeq++;
+    final token = _translateCancelToken;
+    _translateCancelToken = null;
+    token?.cancel();
+    if (mounted) {
+      setState(() {
+        _translating = false;
+        if (!silent) {
+          _statusBarText = 'Translation stopped.';
+        }
+      });
+    } else {
+      _translating = false;
+    }
   }
 
   Future<void> _translateCurrentText() async {
-    final source = _englishCtrl.text.trim();
-    if (source.isEmpty || _translating) return;
+    if (_translating) {
+      _stopTranslation();
+      return;
+    }
+    final source = _englishCtrl.text.replaceAll('\uFFFC', '').trim();
+    if (source.isEmpty) return;
+
+    final seq = ++_translateSeq;
+    final token = CancelToken();
+    _translateCancelToken = token;
 
     setState(() {
       _translating = true;
@@ -267,20 +351,23 @@ class _HomeScreenState extends State<HomeScreen> {
       final doc = await _aiService.translateAndAlign(
         englishText: _englishCtrl.text,
         settings: _settings,
+        cancelToken: token,
         onProgress: (done, total) {
-          if (!mounted) return;
+          if (!mounted || seq != _translateSeq || token.isCancelled) return;
           setState(() {
             _loadingMessage = 'Translating sentence $done of $total...';
           });
         },
       );
+      if (!mounted || seq != _translateSeq || token.isCancelled) return;
       await widget.db.addHistory(doc);
-      if (!mounted) return;
+      if (!mounted || seq != _translateSeq || token.isCancelled) return;
       setState(() {
         _currentDoc = doc;
         _alignmentIndex = AlignmentLookupIndex(doc);
         _translationDirty = false;
         _translating = false;
+        _translateCancelToken = null;
         _alignmentBadge =
             'Aligned (${doc.sentences.length} sentences • ${doc.modelUsed})';
         _statusBarText = _settings.readModeEnabled
@@ -288,11 +375,91 @@ class _HomeScreenState extends State<HomeScreen> {
             : 'Translation ready!';
       });
       _saveWorkspaceMeta(immediate: true);
+    } on TranslationCancelledException {
+      if (!mounted || seq != _translateSeq) return;
+      setState(() {
+        _translating = false;
+        _translateCancelToken = null;
+      });
     } catch (exc) {
-      if (!mounted) return;
-      setState(() => _translating = false);
+      if (!mounted || seq != _translateSeq || token.isCancelled) return;
+      setState(() {
+        _translating = false;
+        _translateCancelToken = null;
+      });
       _showMessage(exc.toString());
     }
+  }
+
+  void _openNewspaperMode() {
+    final preset =
+        kThemePresets[_settings.themeName] ?? kThemePresets['Newspaper']!;
+    showNewspaperSheet(
+      context: context,
+      db: widget.db,
+      aiService: _aiService,
+      scraperService: _newspaperService,
+      settings: _settings,
+      theme: preset,
+      initialHeadlines: _cachedHeadlines,
+      initialScraperLabel: _cachedHeadlinesScraper,
+      articleCache: _newspaperArticleCache,
+      onHeadlinesUpdated: (headlines, label) {
+        _cachedHeadlines = headlines;
+        _cachedHeadlinesScraper = label;
+      },
+      onScraperConfigChanged: (provider, model) {
+        setState(() {
+          _settings.newspaperAiProvider = provider;
+          _settings.newspaperAiModel = model;
+          _statusBarText = provider == 'auto'
+              ? 'Newspaper scraper set to Auto (Active AI).'
+              : provider == 'none'
+                  ? 'Newspaper scraper set to No AI (Fast Parser).'
+                  : 'Newspaper scraper set to $provider ($model).';
+        });
+        widget.onSettingsUpdated(_settings);
+      },
+      onArticleLoaded: _loadNewspaperArticle,
+    );
+  }
+
+  void _loadNewspaperArticle(NewspaperArticle article) {
+    _stopTranslation(silent: true);
+    final payload = article.buildEditorPayload();
+    _settingProgrammatically = true;
+    _englishCtrl.text = payload.text;
+    _settingProgrammatically = false;
+    setState(() {
+      _currentDoc = null;
+      _alignmentIndex = AlignmentLookupIndex(null);
+      _translationDirty = false;
+      _inlineImageUrls = payload.imageUrls;
+      _inlineImageCaptions = payload.imageCaptions;
+      _articleHeadlineLen = payload.headlineLength;
+      _articleMetaStart = payload.metaStart;
+      _articleMetaEnd = payload.metaEnd;
+      _settings.readModeEnabled = true;
+      _wordCount = _countWords(payload.text);
+      _enHighlightStart = null;
+      _enHighlightEnd = null;
+      _bnHighlightStart = null;
+      _bnHighlightEnd = null;
+      final photoNote = payload.imageUrls.isNotEmpty
+          ? ' • ${payload.imageUrls.length} photo(s)'
+          : '';
+      _alignmentBadge = 'Daily Star loaded$photoNote — tap Translate';
+      _statusBarText =
+          'Loaded via ${article.scraperUsed.isNotEmpty ? article.scraperUsed : "Adaptive Parser"}$photoNote — tap Translate.';
+    });
+    unawaited(widget.db.saveSettings(_settings));
+    widget.onSettingsUpdated(_settings);
+    _saveWorkspaceMeta(immediate: true);
+    unawaited(
+      _wordLookupService.prefetchWordsForText(
+        payload.text.replaceAll('\uFFFC', ' '),
+      ),
+    );
   }
 
   Future<void> _inspectEnglishAtOffset(
@@ -500,30 +667,32 @@ class _HomeScreenState extends State<HomeScreen> {
     if (source == null) return;
 
     setState(() {
-      _translating = true;
+      _busyOther = true;
       _loadingMessage = 'Extracting English text from image (ML Kit OCR)...';
     });
 
     try {
       final extracted = await _ocrService.pickAndRecognizeText(source);
       if (!mounted) return;
-      setState(() => _translating = false);
+      setState(() => _busyOther = false);
       if (extracted == null) return;
+      _stopTranslation(silent: true);
       _settingProgrammatically = true;
       _englishCtrl.text = extracted;
       _settingProgrammatically = false;
       setState(() {
+        _clearInlineArticleMeta();
         _currentDoc = null;
         _alignmentIndex = AlignmentLookupIndex(null);
         _translationDirty = false;
-        _wordCount = RegExp(r'\b\w+\b').allMatches(extracted).length;
+        _wordCount = _countWords(extracted);
         _alignmentBadge = 'OCR loaded';
         _statusBarText = 'Extracted $_wordCount words from image — tap Translate.';
       });
       _saveWorkspaceMeta();
     } catch (exc) {
       if (!mounted) return;
-      setState(() => _translating = false);
+      setState(() => _busyOther = false);
       _showMessage(exc.toString());
     }
   }
@@ -537,14 +706,16 @@ class _HomeScreenState extends State<HomeScreen> {
       if (res == null || res.files.single.path == null) return;
       final content = await File(res.files.single.path!).readAsString();
       if (!mounted) return;
+      _stopTranslation(silent: true);
       _settingProgrammatically = true;
       _englishCtrl.text = content;
       _settingProgrammatically = false;
       setState(() {
+        _clearInlineArticleMeta();
         _currentDoc = null;
         _alignmentIndex = AlignmentLookupIndex(null);
         _translationDirty = false;
-        _wordCount = RegExp(r'\b\w+\b').allMatches(content).length;
+        _wordCount = _countWords(content);
         _alignmentBadge = 'Not translated';
         _statusBarText = 'Imported ${res.files.single.name}.';
       });
@@ -556,7 +727,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _exportAndShare() async {
-    final en = _englishCtrl.text.trim();
+    final en = _englishCtrl.text.replaceAll('\uFFFC', '').trim();
     final bn = _currentDoc?.translatedText.trim() ?? '';
     if (en.isEmpty && bn.isEmpty) {
       _showMessage('Nothing to export yet.');
@@ -596,7 +767,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (name == null || name.isEmpty) return;
     await widget.db.saveSession(
       name,
-      _englishCtrl.text,
+      _englishCtrl.text.replaceAll('\uFFFC', ' '),
       _currentDoc?.translatedText ?? '',
       _currentDoc?.toJsonString() ?? '',
     );
@@ -605,10 +776,12 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _clearBoth() {
+    _stopTranslation(silent: true);
     _settingProgrammatically = true;
     _englishCtrl.clear();
     _settingProgrammatically = false;
     setState(() {
+      _clearInlineArticleMeta();
       _currentDoc = null;
       _alignmentIndex = AlignmentLookupIndex(null);
       _translationDirty = false;
@@ -662,6 +835,10 @@ class _HomeScreenState extends State<HomeScreen> {
           initialTab: tab,
           onSettingsChanged: (updated) {
             setState(() => _settings = updated);
+            _newspaperService.configureAi(
+              updated.newspaperAiProvider,
+              updated.newspaperAiModel,
+            );
             widget.onSettingsUpdated(updated);
           },
         ),
@@ -750,13 +927,13 @@ class _HomeScreenState extends State<HomeScreen> {
         actions: [
           // Compact responsive primary actions + 3-dot overflow menu
           _AppBarPillButton(
-            label: 'Translate',
-            icon: Icons.translate_rounded,
-            active: false,
-            bg: accent,
-            fg: accentText,
-            border: accent,
-            onTap: _translateCurrentText,
+            label: _translating ? 'Stop' : 'Translate',
+            icon: _translating ? Icons.stop_rounded : Icons.translate_rounded,
+            active: _translating,
+            bg: _translating ? const Color(0xFFDC2626) : accent,
+            fg: _translating ? Colors.white : accentText,
+            border: _translating ? const Color(0xFFB91C1C) : accent,
+            onTap: _translating ? _stopTranslation : _translateCurrentText,
           ),
           const SizedBox(width: 4),
           _AppBarPillButton(
@@ -793,6 +970,9 @@ class _HomeScreenState extends State<HomeScreen> {
             tooltip: 'More Options',
             onSelected: (value) async {
               switch (value) {
+                case 'newspaper':
+                  _openNewspaperMode();
+                  break;
                 case 'history':
                   showHistoryAndSessionsSheet(
                     context: context,
@@ -852,6 +1032,14 @@ class _HomeScreenState extends State<HomeScreen> {
               }
             },
             itemBuilder: (_) => [
+              const PopupMenuItem(
+                value: 'newspaper',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.newspaper_rounded),
+                  title: Text('Newspaper Mode (The Daily Star)'),
+                ),
+              ),
               const PopupMenuItem(
                 value: 'history',
                 child: ListTile(
@@ -982,7 +1170,7 @@ class _HomeScreenState extends State<HomeScreen> {
       body: SafeArea(
         child: Column(
           children: [
-            if (_translating)
+            if (_translating || _busyOther)
               Container(
                 color: surface,
                 padding:
@@ -1089,11 +1277,18 @@ class _HomeScreenState extends State<HomeScreen> {
                               : const [],
                           activeSearchIdx: _activeSearchIdx,
                           wordCount: _wordCount,
+                          inlineImageUrls: _inlineImageUrls,
+                          inlineImageCaptions: _inlineImageCaptions,
+                          headlineLength: _articleHeadlineLen,
+                          metaStart: _articleMetaStart,
+                          metaEnd: _articleMetaEnd,
                           onWordTouched: (offset) =>
                               _inspectEnglishAtOffset(offset),
                           onCopy: () {
                             Clipboard.setData(
-                              ClipboardData(text: _englishCtrl.text),
+                              ClipboardData(
+                                text: _englishCtrl.text.replaceAll('\uFFFC', ''),
+                              ),
                             );
                             _showMessage('English text copied.');
                           },

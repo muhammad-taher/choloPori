@@ -13,6 +13,41 @@ class AiServiceException implements Exception {
   String toString() => message;
 }
 
+class TranslationCancelledException implements Exception {
+  final String message;
+  const TranslationCancelledException([this.message = 'Translation stopped.']);
+
+  @override
+  String toString() => message;
+}
+
+class CancelToken {
+  bool _cancelled = false;
+  final List<void Function()> _listeners = [];
+
+  bool get isCancelled => _cancelled;
+
+  void onCancel(void Function() cb) {
+    if (_cancelled) {
+      cb();
+    } else {
+      _listeners.add(cb);
+    }
+  }
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    final snapshot = List<void Function()>.from(_listeners);
+    _listeners.clear();
+    for (final cb in snapshot) {
+      try {
+        cb();
+      } catch (_) {}
+    }
+  }
+}
+
 class UnifiedAiService {
   final DatabaseService db;
   List<ModelOption> cachedLiveGeminiModels = [];
@@ -20,44 +55,71 @@ class UnifiedAiService {
 
   UnifiedAiService(this.db);
 
+  void _checkCancelled(CancelToken? cancelToken) {
+    if (cancelToken?.isCancelled == true) {
+      throw const TranslationCancelledException();
+    }
+  }
+
   Future<TranslationDocument> translateAndAlign({
     required String englishText,
     required AppSettings settings,
     void Function(int done, int total)? onProgress,
+    CancelToken? cancelToken,
   }) async {
+    _checkCancelled(cancelToken);
     final sentences = segmentEnglishText(englishText);
     if (sentences.isEmpty) {
       throw const AiServiceException('Please enter some English text first.');
     }
 
-    switch (settings.aiProvider) {
-      case 'gemini':
-        return _translateWithGemini(
-          sourceText: englishText,
-          sentences: sentences,
-          modelName: settings.geminiModel,
-          onProgress: onProgress,
-        );
-      case 'cloudflare':
-        return _translateWithCloudflare(
-          sourceText: englishText,
-          sentences: sentences,
-          accountId: settings.cloudflareAccountId,
-          modelName: settings.cloudflareModel,
-          onProgress: onProgress,
-        );
-      default:
-        return _translateWithGoogleTranslate(
-          sourceText: englishText,
-          sentences: sentences,
-          onProgress: onProgress,
-        );
+    final client = http.Client();
+    cancelToken?.onCancel(client.close);
+    try {
+      switch (settings.aiProvider) {
+        case 'gemini':
+          return await _translateWithGemini(
+            sourceText: englishText,
+            sentences: sentences,
+            modelName: settings.geminiModel,
+            client: client,
+            cancelToken: cancelToken,
+            onProgress: onProgress,
+          );
+        case 'cloudflare':
+          return await _translateWithCloudflare(
+            sourceText: englishText,
+            sentences: sentences,
+            accountId: settings.cloudflareAccountId,
+            modelName: settings.cloudflareModel,
+            client: client,
+            cancelToken: cancelToken,
+            onProgress: onProgress,
+          );
+        default:
+          return await _translateWithGoogleTranslate(
+            sourceText: englishText,
+            sentences: sentences,
+            client: client,
+            cancelToken: cancelToken,
+            onProgress: onProgress,
+          );
+      }
+    } on TranslationCancelledException {
+      rethrow;
+    } catch (_) {
+      _checkCancelled(cancelToken);
+      rethrow;
+    } finally {
+      client.close();
     }
   }
 
   Future<TranslationDocument> _translateWithGoogleTranslate({
     required String sourceText,
     required List<SourceSentence> sentences,
+    required http.Client client,
+    CancelToken? cancelToken,
     void Function(int done, int total)? onProgress,
   }) async {
     final results = <SentenceTranslationInput>[];
@@ -65,6 +127,7 @@ class UnifiedAiService {
     var done = 0;
 
     for (var i = 0; i < sentences.length; i += batchSize) {
+      _checkCancelled(cancelToken);
       final chunk = sentences.sublist(
         i,
         i + batchSize > sentences.length ? sentences.length : i + batchSize,
@@ -74,7 +137,12 @@ class UnifiedAiService {
         final joined = chunk
             .map((s) => s.text.replaceAll('\n', ' ').trim())
             .join('\n');
-        final translated = await _googleTranslateRaw(joined);
+        final translated = await _googleTranslateRaw(
+          joined,
+          client: client,
+          cancelToken: cancelToken,
+        );
+        _checkCancelled(cancelToken);
         final split = translated.split('\n').map((s) => s.trim()).toList();
         if (split.length == chunk.length && split.every((s) => s.isNotEmpty)) {
           batchLines = split;
@@ -92,18 +160,25 @@ class UnifiedAiService {
         }
       } else {
         for (final sent in chunk) {
+          _checkCancelled(cancelToken);
           final bn = await _googleTranslateRaw(
             sent.text.replaceAll('\n', ' ').trim(),
+            client: client,
+            cancelToken: cancelToken,
           );
+          _checkCancelled(cancelToken);
           results.add(
             SentenceTranslationInput(id: sent.segmentId, bnText: bn),
           );
         }
       }
       done += chunk.length;
-      onProgress?.call(done, sentences.length);
+      if (cancelToken?.isCancelled != true) {
+        onProgress?.call(done, sentences.length);
+      }
     }
 
+    _checkCancelled(cancelToken);
     return buildAlignedDocument(
       sourceText: sourceText,
       sourceSentences: sentences,
@@ -112,7 +187,12 @@ class UnifiedAiService {
     );
   }
 
-  Future<String> _googleTranslateRaw(String text) async {
+  Future<String> _googleTranslateRaw(
+    String text, {
+    http.Client? client,
+    CancelToken? cancelToken,
+  }) async {
+    _checkCancelled(cancelToken);
     final uri = Uri.https('translate.googleapis.com', '/translate_a/single', {
       'client': 'gtx',
       'sl': 'en',
@@ -120,7 +200,15 @@ class UnifiedAiService {
       'dt': 't',
       'q': text,
     });
-    final resp = await http.get(uri).timeout(const Duration(seconds: 12));
+    final http.Response resp;
+    try {
+      resp = await (client != null ? client.get(uri) : http.get(uri))
+          .timeout(const Duration(seconds: 12));
+    } catch (_) {
+      _checkCancelled(cancelToken);
+      rethrow;
+    }
+    _checkCancelled(cancelToken);
     if (resp.statusCode == 429) {
       throw const AiServiceException(
         'Google Translate rate limit reached temporarily. Try again in a moment or switch to Gemini/Cloudflare in Settings.',
@@ -152,6 +240,8 @@ class UnifiedAiService {
     required String sourceText,
     required List<SourceSentence> sentences,
     required String modelName,
+    required http.Client client,
+    CancelToken? cancelToken,
     void Function(int done, int total)? onProgress,
   }) async {
     final apiKey = await db.getActiveSecret('gemini');
@@ -166,6 +256,7 @@ class UnifiedAiService {
     var done = 0;
 
     for (var i = 0; i < sentences.length; i += batchSize) {
+      _checkCancelled(cancelToken);
       final chunk = sentences.sublist(
         i,
         i + batchSize > sentences.length ? sentences.length : i + batchSize,
@@ -191,25 +282,32 @@ $payloadJson
         '/v1beta/models/$modelName:generateContent',
         {'key': apiKey},
       );
-      final resp = await http
-          .post(
-            uri,
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'contents': [
-                {
-                  'parts': [
-                    {'text': prompt}
-                  ]
-                }
-              ],
-              'generationConfig': {
-                'temperature': 0.2,
-                'responseMimeType': 'application/json',
-              },
-            }),
-          )
-          .timeout(const Duration(seconds: 45));
+      final http.Response resp;
+      try {
+        resp = await client
+            .post(
+              uri,
+              headers: {'Content-Type': 'application/json'},
+              body: jsonEncode({
+                'contents': [
+                  {
+                    'parts': [
+                      {'text': prompt}
+                    ]
+                  }
+                ],
+                'generationConfig': {
+                  'temperature': 0.2,
+                  'responseMimeType': 'application/json',
+                },
+              }),
+            )
+            .timeout(const Duration(seconds: 45));
+      } catch (_) {
+        _checkCancelled(cancelToken);
+        rethrow;
+      }
+      _checkCancelled(cancelToken);
 
       if (resp.statusCode != 200) {
         final safeMsg = _extractHttpError(resp.body, resp.statusCode);
@@ -222,11 +320,20 @@ $payloadJson
       } catch (_) {
         parsed = const [];
       }
-      await _reconcileBatchOrFallback(chunk, parsed, results);
+      await _reconcileBatchOrFallback(
+        chunk,
+        parsed,
+        results,
+        client: client,
+        cancelToken: cancelToken,
+      );
       done += chunk.length;
-      onProgress?.call(done, sentences.length);
+      if (cancelToken?.isCancelled != true) {
+        onProgress?.call(done, sentences.length);
+      }
     }
 
+    _checkCancelled(cancelToken);
     return buildAlignedDocument(
       sourceText: sourceText,
       sourceSentences: sentences,
@@ -238,10 +345,13 @@ $payloadJson
   Future<void> _reconcileBatchOrFallback(
     List<SourceSentence> chunk,
     List<SentenceTranslationInput> parsed,
-    List<SentenceTranslationInput> outResults,
-  ) async {
+    List<SentenceTranslationInput> outResults, {
+    http.Client? client,
+    CancelToken? cancelToken,
+  }) async {
     final parsedById = {for (final p in parsed) p.id: p};
     for (final sent in chunk) {
+      _checkCancelled(cancelToken);
       final found = parsedById[sent.segmentId];
       if (found != null && found.bnText.trim().isNotEmpty) {
         outResults.add(found);
@@ -249,10 +359,15 @@ $payloadJson
         try {
           final fallbackBn = await _googleTranslateRaw(
             sent.text.replaceAll('\n', ' ').trim(),
+            client: client,
+            cancelToken: cancelToken,
           );
+          _checkCancelled(cancelToken);
           outResults.add(
             SentenceTranslationInput(id: sent.segmentId, bnText: fallbackBn),
           );
+        } on TranslationCancelledException {
+          rethrow;
         } catch (_) {}
       }
     }
@@ -263,6 +378,8 @@ $payloadJson
     required List<SourceSentence> sentences,
     required String accountId,
     required String modelName,
+    required http.Client client,
+    CancelToken? cancelToken,
     void Function(int done, int total)? onProgress,
   }) async {
     final token = await db.getActiveSecret('cloudflare');
@@ -277,6 +394,7 @@ $payloadJson
     var done = 0;
 
     for (var i = 0; i < sentences.length; i += batchSize) {
+      _checkCancelled(cancelToken);
       final chunk = sentences.sublist(
         i,
         i + batchSize > sentences.length ? sentences.length : i + batchSize,
@@ -284,24 +402,32 @@ $payloadJson
 
       if (modelName.contains('m2m100')) {
         for (final sent in chunk) {
+          _checkCancelled(cancelToken);
           final uri = Uri.https(
             'api.cloudflare.com',
             '/client/v4/accounts/${accountId.trim()}/ai/run/$modelName',
           );
-          final resp = await http
-              .post(
-                uri,
-                headers: {
-                  'Authorization': 'Bearer $token',
-                  'Content-Type': 'application/json',
-                },
-                body: jsonEncode({
-                  'text': sent.text,
-                  'source_lang': 'english',
-                  'target_lang': 'bengali',
-                }),
-              )
-              .timeout(const Duration(seconds: 30));
+          final http.Response resp;
+          try {
+            resp = await client
+                .post(
+                  uri,
+                  headers: {
+                    'Authorization': 'Bearer $token',
+                    'Content-Type': 'application/json',
+                  },
+                  body: jsonEncode({
+                    'text': sent.text,
+                    'source_lang': 'english',
+                    'target_lang': 'bengali',
+                  }),
+                )
+                .timeout(const Duration(seconds: 30));
+          } catch (_) {
+            _checkCancelled(cancelToken);
+            rethrow;
+          }
+          _checkCancelled(cancelToken);
           if (resp.statusCode != 200) {
             throw AiServiceException(
               'Cloudflare error: ${_extractHttpError(resp.body, resp.statusCode)}',
@@ -331,27 +457,34 @@ $payloadJson
           'api.cloudflare.com',
           '/client/v4/accounts/${accountId.trim()}/ai/run/$modelName',
         );
-        final resp = await http
-            .post(
-              uri,
-              headers: {
-                'Authorization': 'Bearer $token',
-                'Content-Type': 'application/json',
-              },
-              body: jsonEncode({
-                'messages': [
-                  {
-                    'role': 'system',
-                    'content':
-                        'You are an expert English-to-Bangla translator. Output valid JSON only with no markdown or extra commentary.',
-                  },
-                  {'role': 'user', 'content': prompt},
-                ],
-                'temperature': 0.2,
-                'max_tokens': 4096,
-              }),
-            )
-            .timeout(const Duration(seconds: 45));
+        final http.Response resp;
+        try {
+          resp = await client
+              .post(
+                uri,
+                headers: {
+                  'Authorization': 'Bearer $token',
+                  'Content-Type': 'application/json',
+                },
+                body: jsonEncode({
+                  'messages': [
+                    {
+                      'role': 'system',
+                      'content':
+                          'You are an expert English-to-Bangla translator. Output valid JSON only with no markdown or extra commentary.',
+                    },
+                    {'role': 'user', 'content': prompt},
+                  ],
+                  'temperature': 0.2,
+                  'max_tokens': 4096,
+                }),
+              )
+              .timeout(const Duration(seconds: 45));
+        } catch (_) {
+          _checkCancelled(cancelToken);
+          rethrow;
+        }
+        _checkCancelled(cancelToken);
 
         if (resp.statusCode != 200) {
           throw AiServiceException(
@@ -366,13 +499,22 @@ $payloadJson
         } catch (_) {
           parsed = const [];
         }
-        await _reconcileBatchOrFallback(chunk, parsed, results);
+        await _reconcileBatchOrFallback(
+          chunk,
+          parsed,
+          results,
+          client: client,
+          cancelToken: cancelToken,
+        );
       }
 
       done += chunk.length;
-      onProgress?.call(done, sentences.length);
+      if (cancelToken?.isCancelled != true) {
+        onProgress?.call(done, sentences.length);
+      }
     }
 
+    _checkCancelled(cancelToken);
     return buildAlignedDocument(
       sourceText: sourceText,
       sourceSentences: sentences,
@@ -380,6 +522,145 @@ $payloadJson
       modelUsed: 'Cloudflare ($modelName)',
     );
   }
+
+  /// Route a structured JSON prompt to Gemini or Cloudflare without mutating
+  /// the active translation provider/model inside [settings].
+  Future<(String, String)> completeJson({
+    required String systemPrompt,
+    required String userPrompt,
+    required AppSettings settings,
+    double temperature = 0.1,
+    int maxTokens = 4096,
+    String providerOverride = '',
+    String modelOverride = '',
+  }) async {
+    final prov = providerOverride.trim().toLowerCase();
+    final targetProvider =
+        (prov.isEmpty || prov == 'auto') ? settings.aiProvider : prov;
+    final cleanModel = modelOverride.trim();
+
+    if (targetProvider == 'none') {
+      throw const AiServiceException(
+        'AI scraping disabled; using adaptive parser.',
+      );
+    }
+
+    Future<(String, String)> callGemini(String model) async {
+      final apiKey = await db.getActiveSecret('gemini');
+      if (apiKey == null || apiKey.trim().isEmpty) {
+        throw const AiServiceException('No Gemini API key configured.');
+      }
+      final uri = Uri.https(
+        'generativelanguage.googleapis.com',
+        '/v1beta/models/$model:generateContent',
+        {'key': apiKey.trim()},
+      );
+      final resp = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'systemInstruction': {
+                'parts': [
+                  {'text': systemPrompt}
+                ]
+              },
+              'contents': [
+                {
+                  'parts': [
+                    {'text': userPrompt}
+                  ]
+                }
+              ],
+              'generationConfig': {
+                'temperature': temperature,
+                'maxOutputTokens': maxTokens,
+                'responseMimeType': 'application/json',
+              },
+            }),
+          )
+          .timeout(const Duration(seconds: 40));
+      if (resp.statusCode != 200) {
+        throw AiServiceException(
+          'Gemini error: ${_extractHttpError(resp.body, resp.statusCode)}',
+        );
+      }
+      final raw = extractGeminiText(resp.body);
+      if (raw.trim().isEmpty) {
+        throw const AiServiceException('Gemini returned empty JSON output.');
+      }
+      return (raw, 'Gemini ($model)');
+    }
+
+    Future<(String, String)> callCloudflare(String model) async {
+      final token = await db.getActiveSecret('cloudflare');
+      final accId = settings.cloudflareAccountId.trim();
+      if (token == null || token.trim().isEmpty || accId.isEmpty) {
+        throw const AiServiceException(
+          'Cloudflare Account ID & API Token not configured.',
+        );
+      }
+      final activeModel = model.contains('m2m100')
+          ? '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
+          : model;
+      final uri = Uri.https(
+        'api.cloudflare.com',
+        '/client/v4/accounts/$accId/ai/run/$activeModel',
+      );
+      final resp = await http
+          .post(
+            uri,
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'messages': [
+                {'role': 'system', 'content': systemPrompt},
+                {'role': 'user', 'content': userPrompt},
+              ],
+              'temperature': temperature,
+              'max_tokens': maxTokens,
+            }),
+          )
+          .timeout(const Duration(seconds: 45));
+      if (resp.statusCode != 200) {
+        throw AiServiceException(
+          'Cloudflare error: ${_extractHttpError(resp.body, resp.statusCode)}',
+        );
+      }
+      final raw = extractCloudflareText(jsonDecode(resp.body));
+      if (raw.trim().isEmpty) {
+        throw const AiServiceException('Cloudflare returned empty JSON output.');
+      }
+      return (raw, 'Cloudflare ($activeModel)');
+    }
+
+    if (targetProvider == 'gemini') {
+      return callGemini(cleanModel.isNotEmpty ? cleanModel : settings.geminiModel);
+    }
+    if (targetProvider == 'cloudflare') {
+      return callCloudflare(
+        cleanModel.isNotEmpty ? cleanModel : settings.cloudflareModel,
+      );
+    }
+
+    // Auto fallback when Google Translate is the main translator
+    final errors = <String>[];
+    try {
+      return await callGemini(settings.geminiModel);
+    } catch (e) {
+      errors.add('Gemini: $e');
+    }
+    try {
+      return await callCloudflare(settings.cloudflareModel);
+    } catch (e) {
+      errors.add('Cloudflare: $e');
+    }
+    throw AiServiceException('No LLM available for AI scraping. ${errors.join('; ')}');
+  }
+
+  static String stripJsonWrappers(String raw) => _extractJsonPayload(raw);
 
   Future<EasyBanglaExplanation> explainInEasyBangla({
     required String selectedBangla,

@@ -110,10 +110,11 @@ class DatabaseService {
 
   Future<void> addHistory(TranslationDocument doc) async {
     final database = await db;
-    final cleanSrc = doc.sourceText.trim();
+    final cleanSrc = doc.sourceText.replaceAll('\uFFFC', ' ').trim();
     if (cleanSrc.isEmpty) return;
-    final firstLine =
-        cleanSrc.split('\n').firstWhere((l) => l.trim().isNotEmpty, orElse: () => cleanSrc);
+    final firstLine = cleanSrc
+        .split('\n')
+        .firstWhere((l) => l.trim().isNotEmpty, orElse: () => cleanSrc);
     final title =
         firstLine.length > 52 ? '${firstLine.substring(0, 49)}...' : firstLine;
     final srcPrev =

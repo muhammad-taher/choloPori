@@ -258,13 +258,29 @@ List<SourceSentence> segmentEnglishText(String sourceText) {
 
   for (final (pStart, pEnd, trailingSep) in paragraphs) {
     final rawChunk = sourceText.substring(pStart, pEnd);
-    if (rawChunk.trim().isEmpty) continue;
+    if (rawChunk.replaceAll('\uFFFC', '').trim().isEmpty) {
+      if (sentences.isNotEmpty && trailingSep.isNotEmpty) {
+        final last = sentences.last;
+        final combined = '${last.trailingSeparator}$trailingSep';
+        final cleanSep = '\n'.allMatches(combined).length >= 2 ? '\n\n' : combined;
+        sentences[sentences.length - 1] = SourceSentence(
+          segmentId: last.segmentId,
+          paragraphIndex: last.paragraphIndex,
+          sentenceIndex: last.sentenceIndex,
+          text: last.text,
+          start: last.start,
+          end: last.end,
+          trailingSeparator: cleanSep,
+        );
+      }
+      continue;
+    }
 
     final sentSpans = _splitParagraphSentences(sourceText, pStart, pEnd);
     for (var sIdx = 0; sIdx < sentSpans.length; sIdx++) {
       final (sStart, sEnd) = sentSpans[sIdx];
       final rawText = sourceText.substring(sStart, sEnd);
-      if (rawText.trim().isEmpty) continue;
+      if (rawText.replaceAll('\uFFFC', '').trim().isEmpty) continue;
       final isLastInPara = sIdx == sentSpans.length - 1;
       sentences.add(
         SourceSentence(
